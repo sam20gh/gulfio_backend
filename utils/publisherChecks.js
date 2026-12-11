@@ -9,6 +9,7 @@ const dns = require('dns').promises;
 const cheerio = require('cheerio');
 const { safeGet, describeFetchError } = require('./safeFetch');
 const { looksTruncated } = require('./rssTeaser');
+const { parseFeedDate } = require('./rssItem');
 
 const TOKEN_PREFIX = 'gulfio-site-verification';
 const META_NAME = 'gulfio-site-verification';
@@ -120,11 +121,8 @@ const bodyOf = ($el) => {
     const $b = cheerio.load(html);
     return { text: $b.text().replace(/\s+/g, ' ').trim(), hasImg: $b('img[src]').length > 0 };
 };
-const toDate = (s) => {
-    if (!s) return null;
-    const d = new Date(s);
-    return Number.isNaN(d.getTime()) ? null : d;
-};
+// Same reader as the scraper, so localized dates (24.ae's Hijri "2 رجب 1448") count as dated.
+const toDate = (s) => parseFeedDate(s);
 
 function parseFeed(body) {
     const $ = cheerio.load(body, { xmlMode: true });

@@ -6,6 +6,7 @@ const Source = require('../models/Source');
 const Article = require('../models/Article');
 const { extractContentWithFallback, safeSelect, detectBlock, fallbackImage } = require('./selectorTools');
 const { looksTruncated, stripReadMore } = require('../utils/rssTeaser');
+const { articlePageReason, isImageMedia, parseFeedDate } = require('../utils/rssItem');
 const { decodeEmailCloaks } = require('../utils/emailCloak');
 // The module exports the function itself (module.exports = fetchWithPuppeteer), not an object.
 const fetchWithPuppeteer = require('./fetchWithPuppeteer');
@@ -373,6 +374,7 @@ async function assessFreshness(source, links, publishDates, testResults) {
         lastSavedAt: null,
         newestPublishedAt: null,
         stale: false,
+        failing: false,
     };
     testResults.freshness = freshness;
     const warn = (msg) => {
@@ -402,7 +404,24 @@ async function assessFreshness(source, links, publishDates, testResults) {
                     testResults.steps.push(`ℹ️ All ${urls.length} links already stored (last new article saved ${formatAge(sinceSaved)} ago)`);
                 }
             } else {
-                testResults.steps.push(`✅ ${urls.length - freshness.linksAlreadyStored} of ${urls.length} links are new`);
+                const fresh = urls.length - freshness.linksAlreadyStored;
+                testResults.steps.push(`✅ ${fresh} of ${urls.length} links are new`);
+                // New stories keep appearing but none get stored: items are failing between
+                // fetch and save (24.ae: 6 months of Invalid Date rejections, no error surfaced).
+                const quietMs = Math.max(48, 2 * (FREQUENCY_HOURS[source.frequency] || 24)) * 60 * 60 * 1000;
+                // Never saved anything: measure from when the source was added (Darb24 never saved one).
+                const savedAt = latest ? latest._id.getTimestamp().getTime()
+                    : source._id && typeof source._id.getTimestamp === 'function' ? source._id.getTimestamp().getTime() : null;
+                const sinceSaved = savedAt == null ? null : now - savedAt;
+                const scrapedSince = source.lastScraped && new Date(source.lastScraped).getTime() > savedAt;
+                if (sinceSaved != null && sinceSaved > quietMs && scrapedSince) {
+                    freshness.failing = true;
+                    const msg = latest
+                        ? `${fresh} stories here aren't stored, yet nothing has been saved in ${formatAge(sinceSaved)} although the scraper keeps running — stories are failing before they're saved. Check the scraper-job logs for this source.`
+                        : `${fresh} stories here aren't stored and this source has never saved one in the ${formatAge(sinceSaved)} since it was added, although the scraper runs it — stories are failing before they're saved. Check the scraper-job logs for this source.`;
+                    testResults.warnings.push(msg);
+                    testResults.steps.push(`⚠️ ${msg}`);
+                }
             }
         }
 
@@ -431,8 +450,22 @@ async function assessFreshness(source, links, publishDates, testResults) {
  */
 const RSS_DEFAULT_CONTENT_SELECTOR = 'article p, .content p, .entry-content p, .post-content p, .article-body p, p';
 
-async function readRssArticlePage(url, source) {
+/** The text production saves from an RSS item's article page (`$` is consumed: cloaks decoded, scripts removed). */
+function extractRssPageText($, source) {
     const selector = source.contentSelector || RSS_DEFAULT_CONTENT_SELECTOR;
+    decodeEmailCloaks($);
+    const sel = safeSelect($, selector);
+    if (!sel.ok) return { text: '', error: `contentSelector “${selector}” can’t be used on article pages (${sel.error})`, selector };
+    sel.$els.find('script, style, noscript, template').remove();
+    const parts = [];
+    sel.$els.each((_, el) => {
+        const t = $(el).text().trim();
+        if (t.length > 10) parts.push(t);
+    });
+    return { text: parts.join('\n\n'), selector, defaulted: !source.contentSelector };
+}
+
+async function readRssArticlePage(url, source) {
     let response;
     try {
         response = await axios.get(url, {
@@ -447,18 +480,84 @@ async function readRssArticlePage(url, source) {
     const block = detectBlock({ status: response.status, headers: response.headers || {}, body });
     if (block) return { text: '', error: `Article page blocked by ${block.vendor} (${block.mode}, HTTP ${response.status})` };
     if (response.status >= 400) return { text: '', error: `Article page answered HTTP ${response.status}` };
+    return extractRssPageText(cheerio.load(body), source);
+}
 
-    const $ = cheerio.load(body);
-    decodeEmailCloaks($);
-    const sel = safeSelect($, selector);
-    if (!sel.ok) return { text: '', error: `contentSelector “${selector}” can’t be used on article pages (${sel.error})`, selector };
-    sel.$els.find('script, style, noscript, template').remove();
-    const parts = [];
-    sel.$els.each((_, el) => {
-        const t = $(el).text().trim();
-        if (t.length > 10) parts.push(t);
-    });
-    return { text: parts.join('\n\n'), selector, defaulted: !source.contentSelector };
+// ---------------------------------------------------------------------------
+// Feed items — read the way production's rssScraperV3 does (content:encoded before
+// description, media marked by type="image/…" counts as an image, localized dates).
+// ---------------------------------------------------------------------------
+
+const asArray = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+
+/** Text of an xml2js node ({ explicitArray: false, mergeAttrs: true }): a string, or `_` when the element has attributes. */
+function xmlText(v) {
+    if (v == null) return '';
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) return xmlText(v[0]);
+    if (typeof v === 'object' && typeof v._ === 'string') return v._;
+    return '';
+}
+
+async function parseFeed(xml) {
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, mergeAttrs: true });
+    const result = await parser.parseStringPromise(String(xml).replace(/^\uFEFF/, ''));
+    const feedType = result.rss ? 'RSS' : result.feed ? 'Atom' : result['rdf:RDF'] ? 'RDF' : 'Unknown';
+    const items = feedType === 'RSS' ? asArray(result.rss.channel && result.rss.channel.item)
+        : feedType === 'Atom' ? asArray(result.feed.entry)
+            : feedType === 'RDF' ? asArray(result['rdf:RDF'].item)
+                : [];
+    return { feedType, items };
+}
+
+/** One feed item → the fields production extracts. `baseUrl` resolves relative image URLs. */
+function readRssItem(item, feedType, baseUrl) {
+    const atom = feedType === 'Atom';
+    const title = xmlText(item.title).replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1').trim();
+
+    const fullBody = atom ? xmlText(item.content) : xmlText(item['content:encoded']);
+    const summary = atom ? xmlText(item.summary) : xmlText(item.description);
+    const html = (fullBody.trim() ? fullBody : summary).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+    const text = cheerio.load(`<div>${html}</div>`).text().replace(/\s+/g, ' ').trim();
+
+    let url;
+    if (atom) {
+        const links = asArray(item.link);
+        const alt = links.find((l) => l && typeof l === 'object' && (!l.rel || l.rel === 'alternate')) || links[0];
+        url = typeof alt === 'string' ? alt : (alt && alt.href) || xmlText(item.id);
+    } else {
+        url = xmlText(item.link) || xmlText(item.guid);
+    }
+    url = String(url || '').trim();
+
+    const pubDateRaw = (atom
+        ? xmlText(item.published) || xmlText(item.updated)
+        : xmlText(item.pubDate) || xmlText(item['dc:date'])).trim();
+
+    const images = [];
+    const media = [
+        ...asArray(item['media:content']),
+        ...asArray(item['media:group']).flatMap((g) => asArray(g && g['media:content'])),
+    ];
+    for (const m of media) if (m && typeof m === 'object' && isImageMedia(m)) images.push(m.url);
+    for (const t of asArray(item['media:thumbnail'])) if (t && typeof t === 'object' && t.url) images.push(t.url);
+    for (const e of asArray(item.enclosure)) if (e && typeof e === 'object' && isImageMedia(e)) images.push(e.url);
+    const imgRegex = /<img[^>]+src="([^"]+)"/gi;
+    let match;
+    while ((match = imgRegex.exec(html)) !== null) images.push(match[1]);
+
+    return {
+        title,
+        url,
+        html,
+        text,
+        hasFullBody: Boolean(fullBody.trim()),
+        images: normalizeImages([...new Set(images)], baseUrl),
+        pubDateRaw,
+        publishedAt: parseFeedDate(pubDateRaw),
+        // Readable by a plain `new Date()` — what the scraper relied on before localized dates.
+        standardDate: Boolean(pubDateRaw) && !Number.isNaN(new Date(pubDateRaw).getTime()),
+    };
 }
 
 /**
@@ -503,25 +602,9 @@ async function testRSSSource(source) {
         testResults.steps.push('Parsing XML content...');
         console.log('🔍 Parsing XML content...');
 
-        const parser = new xml2js.Parser({
-            explicitArray: false,
-            ignoreAttrs: false,
-            mergeAttrs: true
-        });
-
-        const result = await parser.parseStringPromise(response.data);
-
-        // Support both RSS and Atom feeds
-        const feedType = result.rss ? 'RSS' : result.feed ? 'Atom' : 'Unknown';
+        const { feedType, items } = await parseFeed(response.data);
         testResults.steps.push(`✅ ${feedType} feed parsed successfully`);
         console.log(`✅ ${feedType} feed parsed successfully`);
-
-        let items = [];
-        if (result.rss && result.rss.channel && result.rss.channel.item) {
-            items = Array.isArray(result.rss.channel.item) ? result.rss.channel.item : [result.rss.channel.item];
-        } else if (result.feed && result.feed.entry) {
-            items = Array.isArray(result.feed.entry) ? result.feed.entry : [result.feed.entry];
-        }
 
         testResults.steps.push(`✅ Found ${items.length} items in feed`);
         console.log(`✅ Found ${items.length} items in feed`);
@@ -534,6 +617,7 @@ async function testRSSSource(source) {
 
         // Step 3: Process first 3 items
         const testItems = items.slice(0, 3);
+        const baseUrl = new URL(source.url).origin;
         testResults.steps.push(`Processing first ${testItems.length} items...`);
 
         for (let i = 0; i < testItems.length; i++) {
@@ -541,93 +625,41 @@ async function testRSSSource(source) {
             console.log(`🧪 Testing RSS item ${i + 1}`);
 
             try {
-                // Extract title
-                let title = '';
-                if (feedType === 'RSS') {
-                    title = item.title || '';
-                } else if (feedType === 'Atom') {
-                    title = typeof item.title === 'object' ? item.title._ || item.title : item.title || '';
-                }
-                title = title.replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1').trim();
+                const it = readRssItem(item, feedType, baseUrl);
+                const { title, url, html: content } = it;
+                let textContent = it.text;
 
-                // Extract content
-                let content = '';
-                if (feedType === 'RSS') {
-                    content = item.description || item['content:encoded'] || '';
-                } else if (feedType === 'Atom') {
-                    content = item.content ? (typeof item.content === 'object' ? item.content._ || item.content : item.content) : item.summary || '';
-                }
-                content = content.replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1');
-
-                // Strip HTML tags from content for text length calculation
-                let textContent = content.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-
-                // Extract URL
-                let url = '';
-                if (feedType === 'RSS') {
-                    url = item.link || item.guid || '';
-                } else if (feedType === 'Atom') {
-                    url = typeof item.link === 'object' ? item.link.href : item.link || item.id || '';
-                }
-
-                // Same rule as production: short or teaser text → read the article page.
-                const teaser = looksTruncated(textContent);
-                if ((textContent.length < 200 || teaser) && url && /^https?:\/\//i.test(String(url).trim())) {
-                    const page = await readRssArticlePage(String(url).trim(), source);
+                // Same rule as production: short, teaser or summary-only text → read the article page.
+                const reason = articlePageReason(textContent, { hasFullBody: it.hasFullBody });
+                if (reason && /^https?:\/\//i.test(url)) {
+                    const what = { short: 'short text', teaser: 'a teaser', summary: 'only a summary' }[reason];
+                    const page = await readRssArticlePage(url, source);
                     if (page.error) {
                         testResults.warnings.push(`Item ${i + 1}: ${page.error}. The feed text will be saved instead.`);
                     } else if (page.text.length > textContent.length) {
-                        testResults.steps.push(`✅ Item ${i + 1}: feed had ${teaser ? 'a teaser' : 'short text'} (${textContent.length} chars) — read ${page.text.length} chars from the article page${page.defaulted ? ' with the default selector' : ''}`);
+                        testResults.steps.push(`✅ Item ${i + 1}: feed had ${what} (${textContent.length} chars) — read ${page.text.length} chars from the article page${page.defaulted ? ' with the default selector' : ''}`);
                         textContent = page.text;
                     } else {
-                        testResults.warnings.push(`Item ${i + 1}: the article page gave no more text than the feed (${page.text.length} vs ${textContent.length} chars). Check contentSelector.`);
+                        testResults.warnings.push(`Item ${i + 1}: the feed has ${what} (${textContent.length} chars) and the article page gave no more with contentSelector “${page.selector}” (${page.text.length} chars). Set a contentSelector for the article body — Diagnose can suggest one.`);
                     }
                 }
                 if (looksTruncated(textContent)) textContent = stripReadMore(textContent);
 
-                // Extract publication date
-                let pubDate = '';
-                if (feedType === 'RSS') {
-                    pubDate = item.pubDate || item['dc:date'] || '';
-                } else if (feedType === 'Atom') {
-                    pubDate = item.published || item.updated || '';
+                if (it.pubDateRaw && !it.publishedAt) {
+                    testResults.warnings.push(`Item ${i + 1}: publish date “${it.pubDateRaw}” can’t be read — production saves the scrape time instead.`);
+                } else if (it.publishedAt && !it.standardDate && i === 0) {
+                    testResults.steps.push(`ℹ️ Feed dates are localized (“${it.pubDateRaw}”) — read as ${it.publishedAt.toISOString()}`);
                 }
 
-                // Extract images
-                let images = [];
-                if (feedType === 'RSS') {
-                    // Check for media:content, media:thumbnail, enclosure
-                    if (item['media:content']) {
-                        const mediaContent = Array.isArray(item['media:content']) ? item['media:content'] : [item['media:content']];
-                        images = images.concat(mediaContent.filter(m => m.url && m.medium === 'image').map(m => m.url));
-                    }
-                    if (item['media:thumbnail']) {
-                        const mediaThumbnail = Array.isArray(item['media:thumbnail']) ? item['media:thumbnail'] : [item['media:thumbnail']];
-                        images = images.concat(mediaThumbnail.filter(m => m.url).map(m => m.url));
-                    }
-                    if (item.enclosure && item.enclosure.type && item.enclosure.type.startsWith('image/')) {
-                        images.push(item.enclosure.url);
-                    }
-                }
-
-                // Look for images in content
-                const imgRegex = /<img[^>]+src="([^"]+)"/gi;
-                let match;
-                while ((match = imgRegex.exec(content)) !== null) {
-                    images.push(match[1]);
-                }
-
-                // Remove duplicates and clean images
-                const baseUrl = new URL(source.url).origin;
-                images = normalizeImages([...new Set(images)], baseUrl);
-
+                const images = it.images;
                 const articleData = {
                     url: url || 'No URL found',
                     title: title || 'No title found',
                     content: textContent || 'No content found',
                     htmlContent: content,
                     images: images,
-                    pubDate: pubDate,
+                    pubDate: it.pubDateRaw,
+                    publishedAt: it.publishedAt ? it.publishedAt.toISOString() : null,
                     contentLength: textContent.length,
                     titleLength: title.length,
                     imageCount: images.length
@@ -645,11 +677,8 @@ async function testRSSSource(source) {
 
         testResults.steps.push(`✅ Completed processing ${testResults.articles.length} RSS items`);
 
-        const itemUrls = items.map((item) => {
-            const link = feedType === 'Atom' && item.link && typeof item.link === 'object' ? item.link.href : item.link;
-            return typeof link === 'string' ? link.trim() : '';
-        });
-        await assessFreshness(source, itemUrls, testResults.articles.map((a) => parseDate(a.pubDate)), testResults);
+        const itemUrls = items.map((item) => readRssItem(item, feedType, baseUrl).url);
+        await assessFreshness(source, itemUrls, testResults.articles.map((a) => parseDate(a.publishedAt)), testResults);
         testResults.success = testResults.articles.length > 0 && testResults.articles.some(a => a.title !== 'No title found');
 
         console.log(`🏁 RSS test completed for ${source.name}`);
@@ -1044,4 +1073,5 @@ module.exports = testSingleSource;
 module.exports.helpers = {
     cleanText, isElementVisible, normalizeImages, resolveHref, getListApiConfig, fetchApiListingLinks,
     extractPublishedAt, assessFreshness, PREVIEW_FIELDS,
+    parseFeed, readRssItem, extractRssPageText, RSS_DEFAULT_CONTENT_SELECTOR, DAY_MS, FREQUENCY_HOURS, formatAge,
 };

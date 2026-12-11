@@ -19,8 +19,9 @@ const testSingleSource = require('./testSingleSource');
 
 const {
     isElementVisible, normalizeImages, resolveHref, getListApiConfig, fetchApiListingLinks,
-    extractPublishedAt, assessFreshness,
+    extractPublishedAt, assessFreshness, parseFeed, readRssItem, extractRssPageText,
 } = testSingleSource.helpers;
+const { articlePageReason } = require('../utils/rssItem');
 
 const HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -398,6 +399,173 @@ function blockedVerdict(f, where) {
     };
 }
 
+// ─────────────────────────────── RSS ───────────────────────────────
+
+const RSS_SAMPLE = 3;
+
+/**
+ * RSS sources: titles, links, images and dates come from the feed — only the story body
+ * can need the article page (teaser or summary-only feeds such as 24.ae), and that read
+ * uses contentSelector. So the report checks the feed fields as production reads them
+ * and, when the body comes from the page, verifies a contentSelector on two articles.
+ */
+async function diagnoseRss(source, listing, report) {
+    let parsed;
+    try {
+        parsed = await parseFeed(listing.body);
+    } catch (err) {
+        report.verdict = { kind: 'http', severity: 'bad', title: 'Feed isn’t valid XML', detail: `The feed URL answered but couldn’t be parsed (${err.message}). It may now serve an HTML page.`, actions: [] };
+        return report;
+    }
+    const baseUrl = new URL(source.url).origin;
+    const items = parsed.items.map((it) => readRssItem(it, parsed.feedType, baseUrl));
+    report.listing.items = items.length;
+    if (!items.length) {
+        report.verdict = { kind: 'http', severity: 'bad', title: 'Feed has no items', detail: 'The feed URL answered but contains no <item> or <entry> elements. The feed may have moved.', actions: ['pause'] };
+        return report;
+    }
+    const sample = items.slice(0, RSS_SAMPLE);
+    const first = sample[0];
+
+    // Dates — production falls back to the scrape time when a date can't be read.
+    const withRaw = sample.filter((i) => i.pubDateRaw);
+    const unreadable = withRaw.filter((i) => !i.publishedAt);
+    const localized = withRaw.filter((i) => i.publishedAt && !i.standardDate);
+    const dateSample = withRaw[0] || null;
+    report.feed = {
+        format: parsed.feedType,
+        items: items.length,
+        fullBody: sample.every((i) => i.hasFullBody),
+        date: {
+            status: !withRaw.length || unreadable.length ? 'missing' : 'ok',
+            raw: dateSample ? dateSample.pubDateRaw : null,
+            parsed: dateSample && dateSample.publishedAt ? dateSample.publishedAt.toISOString() : null,
+            localized: localized.length > 0,
+            unreadable: unreadable.length,
+        },
+    };
+
+    // Title and image straight from the feed.
+    const titled = sample.filter((i) => i.title.length > 5);
+    const imaged = sample.filter((i) => i.images.length);
+    const fields = {
+        title: {
+            selector: 'feed <title>',
+            status: titled.length === sample.length ? 'ok' : 'missing',
+            current: { valid: true, error: null, value: first.title },
+            candidates: [],
+        },
+        image: {
+            selector: 'feed media:content / enclosure / <img>',
+            status: imaged.length ? 'ok' : 'missing',
+            current: { valid: true, error: imaged.length ? null : 'No item carries an image (media:content, media:thumbnail, image enclosure or <img> in the text)', value: (imaged[0] || first).images.slice(0, 1) },
+            candidates: [],
+            ogImage: null,
+        },
+    };
+
+    // Body: what production saves, and a verified contentSelector when that's the page.
+    const reasons = sample.map((i) => articlePageReason(i.text, { hasFullBody: i.hasFullBody }));
+    const reason = reasons.find(Boolean) || null;
+    const feedLen = Math.max(...sample.map((i) => i.text.length));
+    const contentSelector = source.contentSelector || '';
+    const content = {
+        selector: contentSelector,
+        status: 'ok',
+        current: { valid: true, error: null, length: feedLen, preview: first.text.slice(0, 280), mode: 'feed text' },
+        candidates: [],
+    };
+    report.feed.bodyFrom = reason ? 'article page' : 'feed';
+    report.feed.reason = reason;
+
+    const fetches = [];
+    if (reason) {
+        const urls = sample.filter((i, n) => reasons[n] && /^https?:\/\//i.test(i.url)).map((i) => i.url).slice(0, MAX_ARTICLES);
+        const pages = [];
+        for (const url of urls) {
+            const f = await fetchPage(url);
+            fetches.push(publicFetch(f));
+            if (!f.ok || f.block || f.error) {
+                report.article = { fetches };
+                report.verdict = blockedVerdict(f, 'article pages');
+                return report;
+            }
+            const item = sample.find((i) => i.url === url);
+            pages.push({ url, body: f.body, feedText: item.text });
+        }
+
+        // Production's read with the current selector, page by page.
+        const reads = pages.map((p) => extractRssPageText(cheerio.load(p.body), source));
+        const invalid = reads.find((r) => r.error);
+        const gains = reads.map((r, n) => r.text.length > pages[n].feedText.length);
+        const saved = reads.map((r, n) => (gains[n] ? r.text : pages[n].feedText));
+        content.current = {
+            valid: !invalid,
+            error: invalid ? invalid.error : null,
+            length: saved[0] ? saved[0].length : feedLen,
+            preview: (saved[0] || first.text).slice(0, 280),
+            mode: gains.every(Boolean) ? 'article page' : 'feed text only — the selector found no more on the page',
+        };
+        content.status = invalid ? 'invalid' : gains.every(Boolean) && saved.every((t) => t.length >= CONTENT_OK) ? 'ok' : 'thin';
+
+        // Candidates found on the first page, kept only if they beat the feed on every page.
+        const doms = pages.map((p) => cheerio.load(p.body));
+        content.candidates = contentCandidates(doms[0])
+            .filter((c) => confirmOnAll(doms.map((d, n) => ({ d, n })), ({ d, n }) => {
+                const len = T.extractContentText(d, c.selector, isElementVisible).length;
+                return len >= CONTENT_OK && len > pages[n].feedText.length * 1.5;
+            }))
+            .map(({ _el, ...c }) => c);
+    }
+    fields.content = content;
+    report.article = { sampleUrl: first.url, fetches, fields };
+
+    // Freshness, plus "new stories but nothing saved" (items failing at save time).
+    const fresh = { warnings: [], steps: [], articles: [] };
+    await assessFreshness(source, items.map((i) => i.url), items.map((i) => i.publishedAt).filter(Boolean), fresh);
+    report.freshness = { ...fresh.freshness, warnings: fresh.warnings };
+
+    if (content.status !== 'ok' && content.candidates[0]) report.suggestion.contentSelector = content.candidates[0].selector;
+    const fixable = Object.keys(report.suggestion).length > 0;
+
+    const notes = [];
+    if (localized.length) notes.push(`Dates are localized (“${localized[0].pubDateRaw}”) and are read as ${localized[0].publishedAt.toISOString().slice(0, 16).replace('T', ' ')} UTC.`);
+    if (unreadable.length) notes.push(`${unreadable.length} of ${withRaw.length} dates can’t be read (“${unreadable[0].pubDateRaw}”) — those stories get the scrape time.`);
+    const noteText = notes.length ? ` ${notes.join(' ')}` : '';
+
+    if (report.freshness && report.freshness.failing) {
+        report.verdict = {
+            kind: 'failing', severity: 'bad', title: 'New stories aren’t being saved',
+            detail: `The feed is readable, but ${report.freshness.lastSavedAt ? `nothing from it has been saved since ${report.freshness.lastSavedAt.slice(0, 10)}` : 'nothing from it has ever been saved'} while the scraper keeps running — items are failing at save time. Check the scraper-job logs for “Error processing RSS item … ${source.name}”.${noteText}`,
+            actions: fixable ? ['applySuggestion'] : [],
+        };
+    } else if (content.status !== 'ok') {
+        const what = { short: 'very short text', teaser: 'teasers', summary: 'only a summary of each story' }[reason] || 'short text';
+        report.verdict = {
+            kind: 'selectors', severity: 'warn',
+            title: `Feed carries ${what} — set a content selector`,
+            detail: (fixable
+                ? `Stories are saved as ${int(content.current.length)}-char summaries. The scraper reads the article page for these, but contentSelector “${contentSelector || '(default)'}” finds no more there. The suggested selector below was checked on ${pagesLabel(fetches.length)}.`
+                : `Stories are saved as ${int(content.current.length)}-char summaries and no content selector could be verified automatically — try one by hand in the playground.`) + noteText,
+            actions: fixable ? ['applySuggestion'] : [],
+        };
+    } else if (fields.image.status !== 'ok') {
+        report.verdict = { kind: 'selectors', severity: 'warn', title: 'Feed items carry no image', detail: `Stories will be saved without a picture.${noteText}`, actions: [] };
+    } else if (report.freshness && report.freshness.stale) {
+        report.verdict = { kind: 'dormant', severity: 'warn', title: 'Feed looks dormant', detail: `The feed works, but: ${report.freshness.warnings.join(' ')}`, actions: ['pause'] };
+    } else {
+        report.verdict = {
+            kind: 'healthy', severity: 'ok', title: 'Feed looks healthy',
+            detail: `${items.length} items; titles, links${imaged.length ? ', images' : ''} and dates read correctly and the story body comes from ${reason ? 'the article page' : 'the feed'}.${noteText}`,
+            actions: [],
+        };
+    }
+    return report;
+}
+
+const int = (n) => Number(n || 0).toLocaleString('en-US');
+const pagesLabel = (n) => (n === 1 ? 'the article page' : `${n} article pages`);
+
 /**
  * Diagnose one source. Returns { verdict, listing, article, freshness, suggestion } —
  * `suggestion` holds only the fields that are broken AND have a verified replacement.
@@ -411,14 +579,9 @@ async function diagnoseSource(source) {
     if (source.type === 'rss') {
         if (!listing.ok || listing.block || listing.error) {
             report.verdict = blockedVerdict(listing, 'feed');
-        } else {
-            const items = (listing.body.match(/<(item|entry)[\s>]/gi) || []).length;
-            report.listing.items = items;
-            report.verdict = items
-                ? { kind: 'healthy', severity: 'ok', title: 'Feed is reachable', detail: `The feed returned ${items} items. RSS sources don't use selectors — if stories still aren't saving, run the test for item-level errors.`, actions: [] }
-                : { kind: 'http', severity: 'bad', title: 'Feed has no items', detail: 'The feed URL answered but contains no <item> or <entry> elements. The feed may have moved.', actions: ['pause'] };
+            return report;
         }
-        return report;
+        return diagnoseRss(source, listing, report);
     }
 
     if (!listing.ok || listing.block || listing.error) {
@@ -508,6 +671,12 @@ async function diagnoseSource(source) {
                 ? 'Suggested replacements below were checked against the live pages. Review them in the playground, preview, then apply.'
                 : 'No reliable replacement was found automatically — try selectors by hand in the playground.',
             actions: fixable ? ['applySuggestion'] : [],
+        };
+    } else if (report.freshness && report.freshness.failing) {
+        report.verdict = {
+            kind: 'failing', severity: 'bad', title: 'New stories aren’t being saved',
+            detail: `Selectors work and the listing has stories we don't have, but nothing has been saved since ${report.freshness.lastSavedAt ? report.freshness.lastSavedAt.slice(0, 10) : 'the source was added'} while the scraper keeps running. Check the scraper-job logs for this source.`,
+            actions: [],
         };
     } else if (report.freshness && report.freshness.stale) {
         report.verdict = {
