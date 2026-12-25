@@ -13,6 +13,7 @@ const optionalAuth = require('../middleware/optionalAuth');
 const ensureMongoUser = require('../middleware/ensureMongoUser');
 const { requireStudio, requireAdmin, assertSource } = require('../middleware/studioAuth');
 const redis = require('../utils/redis');
+const feedCachePack = require('../utils/feedCachePack');
 const { getDeepSeekEmbedding } = require('../utils/deepseek');
 const { fromVector, toVector } = require('../utils/vector');
 const { searchArticles, findInContent } = require('../utils/atlasSearch');
@@ -130,6 +131,30 @@ async function trackUserCacheKey(userId, cacheKey) {
     // Non-fatal: cache tracking failure just falls back to TTL-based expiry.
     console.warn('⚠️ trackUserCacheKey error:', err.message);
   }
+}
+
+/** ---- Compact cache payloads (see utils/feedCachePack.js) ---- **/
+const { packJson, unpackJson, packFeedPage } = feedCachePack;
+
+/** Read a cached feed page, re-attaching article content from Mongo. */
+function unpackFeedPage(raw) {
+  return feedCachePack.unpackFeedPage(raw, attachArticleContent);
+}
+
+/** Re-attach `content` to cached articles; drops any that no longer exist. */
+async function attachArticleContent(articles) {
+  if (articles.length === 0) return articles;
+  const docs = await Article.find({ _id: { $in: articles.map((a) => a._id) } })
+    .select('content')
+    .lean();
+  const byId = new Map(docs.map((d) => [d._id.toString(), d]));
+  const out = [];
+  for (const a of articles) {
+    const doc = byId.get(String(a._id));
+    if (!doc) continue; // deleted since it was cached
+    out.push(doc.content === undefined ? a : { ...a, content: doc.content });
+  }
+  return out;
 }
 
 /**
@@ -535,7 +560,8 @@ async function fetchCategoryEngagementStats(lang) {
 const CTX_CACHE_TTL = 5 * 60; // 5 min
 
 function ctxCacheKey(userId) {
-  return `user_ctx_v1_${userId}`;
+  // v2: liked/saved are counts rather than id lists, and the value is packed.
+  return `user_ctx_v2_${userId}`;
 }
 
 function serializeCtx(ctx) {
@@ -547,10 +573,10 @@ function serializeCtx(ctx) {
     preferredSourceIds: Array.from(ctx.preferredSourceIds),
     dislikedCategories: Array.from(ctx.dislikedCategories),
     mutedSourceIds: Array.from(ctx.mutedSourceIds || []),
-    likedIds: Array.from(ctx.likedIds),
+    likedCount: ctx.likedCount,
     likedIdsOrdered: ctx.likedIdsOrdered,
     dislikedIds: Array.from(ctx.dislikedIds),
-    savedIds: Array.from(ctx.savedIds),
+    savedCount: ctx.savedCount,
     viewedIds: Array.from(ctx.viewedIds),
     viewReadFractions: Array.from(ctx.viewReadFractions.entries()),
     followingSourceGroups: Array.from(ctx.followingSourceGroups),
@@ -569,10 +595,10 @@ function deserializeCtx(plain) {
     preferredSourceIds: new Set(plain.preferredSourceIds || []),
     dislikedCategories: new Set(plain.dislikedCategories || []),
     mutedSourceIds: new Set(plain.mutedSourceIds || []),
-    likedIds: new Set(plain.likedIds || []),
+    likedCount: plain.likedCount || 0,
     likedIdsOrdered: plain.likedIdsOrdered || [],
     dislikedIds: new Set(plain.dislikedIds || []),
-    savedIds: new Set(plain.savedIds || []),
+    savedCount: plain.savedCount || 0,
     viewedIds: new Set(plain.viewedIds || []),
     viewReadFractions: new Map(plain.viewReadFractions || []),
     followingSourceGroups: new Set(plain.followingSourceGroups || []),
@@ -597,7 +623,7 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false } = {
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return deserializeCtx(JSON.parse(cached));
+        return deserializeCtx(await unpackJson(cached));
       }
     } catch (err) {
       // Non-fatal: fall through and compute fresh.
@@ -610,10 +636,14 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false } = {
     // Not awaited: the caller already has ctx in hand. Awaiting these cost
     // three sequential Redis round trips (one carrying the whole serialized
     // ctx) on every cache miss.
-    Promise.all([
-      redis.set(cacheKey, JSON.stringify(serializeCtx(ctx)), 'EX', CTX_CACHE_TTL),
-      trackUserCacheKey(userId, cacheKey),
-    ]).catch((err) => console.warn(`⚠️ ctx cache SET error for ${userId}: ${err.message}`));
+    packJson(serializeCtx(ctx))
+      .then((payload) =>
+        Promise.all([
+          redis.set(cacheKey, payload, 'EX', CTX_CACHE_TTL),
+          trackUserCacheKey(userId, cacheKey),
+        ])
+      )
+      .catch((err) => console.warn(`⚠️ ctx cache SET error for ${userId}: ${err.message}`));
   }
   return ctx;
 }
@@ -744,10 +774,12 @@ async function computeUserPersonalizationContext(userId) {
     ]),
     // Explicit "show less from this source" — scorer demotes, never excludes.
     mutedSourceIds: toIdStringSet(user.muted_sources),
-    likedIds: toIdStringSet(user.liked_articles),
+    // Only the totals are used (cache-key state hash). Carrying every liked
+    // id made a heavy user's cached ctx ~80KB, three quarters of it this list.
+    likedCount: toIdStringSet(user.liked_articles).size,
     likedIdsOrdered,
     dislikedIds: toIdStringSet(user.disliked_articles),
-    savedIds: toIdStringSet(user.saved_articles),
+    savedCount: toIdStringSet(user.saved_articles).size,
     viewedIds,
     viewReadFractions,
     followingSourceGroups: new Set(user.following_sources || []),
@@ -1283,8 +1315,8 @@ function applyMMRDiversity(scored, { topN = MMR_TOP_N, lambda = MMR_LAMBDA } = {
 function userStateHash(ctx) {
   if (!ctx) return 0;
   return simpleHash(
-    `${ctx.viewedIds.size}|${ctx.likedIds.size}|${ctx.dislikedIds.size}|` +
-      `${ctx.savedIds.size}|${ctx.preferredCategories.size}|` +
+    `${ctx.viewedIds.size}|${ctx.likedCount}|${ctx.dislikedIds.size}|` +
+      `${ctx.savedCount}|${ctx.preferredCategories.size}|` +
       `${ctx.followingSourceGroups.size}|${ctx.embedding ? ctx.embedding.length : 0}|` +
       `${ctx.dislikedCategories.size}|${ctx.mutedSourceIds?.size || 0}`
   );
@@ -1669,46 +1701,47 @@ async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) 
 }
 
 /**
- * Two-tier cache + stale-while-revalidate for personalized-light.
+ * Stale-while-revalidate cache for personalized-light: one entry per
+ * user/language/limit, holding the last computed page and a freshness tag
+ * (`stateHash_tenMinSlot` at the time it was computed).
  *
- * The fresh key carries stateHash + 10-min slot — it auto-rotates on
- * activity. The stale key has neither — it's a "latest known result" that
- * survives slot rotations and user actions. When the fresh key misses but
- * stale is warm, we return stale instantly and regenerate in the
- * background. A NX-lock prevents two simultaneous misses from both
- * regenerating.
+ *   tag matches the request  -> fresh: serve it
+ *   tag differs              -> stale: serve it now, regenerate in background
+ *   no entry                 -> compute synchronously
+ *
+ * The tag rotates on user activity (stateHash) and every 10 minutes, exactly
+ * as the old separate "fresh" key did. Keeping both tiers in one entry means
+ * a hit is a single Redis read that can travel with the ctx reads, instead
+ * of a stale read plus a fresh read of the same page. A NX-lock prevents two
+ * simultaneous stale hits from both regenerating.
  */
-const SWR_STALE_TTL = 60 * 60; // 1h - stale tier survives across slots/actions
-const SWR_FRESH_TTL = 600;     // 10min - fresh tier (current behaviour)
+const SWR_STALE_TTL = 60 * 60; // 1h - how long a page can be served stale
 const SWR_LOCK_TTL = 30;       // 30s - max compute time
 
-function lightStaleKey(userId, language, limit) {
-  return `articles_pers_v2_stale_${userId}_${language}_${limit}`;
+function lightCacheKey(userId, language, limit) {
+  // v3: packed, content-free, tagged entry (see packFeedPage). The v2
+  // fresh/stale keys written by earlier revisions simply expire.
+  return `articles_pers_v3_${userId}_${language}_${limit}`;
 }
 
 function lightLockKey(userId, language, limit) {
   return `articles_pers_v2_lock_${userId}_${language}_${limit}`;
 }
 
-/**
- * Write a computed page-1 feed to both cache tiers. All four commands go out
- * together (one round trip plus the payload upload) rather than one by one.
- */
-function writeLightCaches({ userId, freshKey, staleKey, articles }) {
-  const payload = JSON.stringify(articles);
+/** Store a computed page-1 feed under its freshness tag. */
+async function writeLightCache({ userId, cacheKey, cacheTag, articles }) {
+  const payload = await packFeedPage(articles, cacheTag);
   return Promise.all([
-    redis.set(freshKey, payload, 'EX', SWR_FRESH_TTL),
-    redis.set(staleKey, payload, 'EX', SWR_STALE_TTL),
-    trackUserCacheKey(userId, freshKey),
-    trackUserCacheKey(userId, staleKey),
+    redis.set(cacheKey, payload, 'EX', SWR_STALE_TTL),
+    trackUserCacheKey(userId, cacheKey),
   ]);
 }
 
 /**
- * Acquire a distributed lock; returns true if we got it.
- * Spawn a background regeneration that writes to fresh + stale keys.
+ * Spawn a background regeneration (guarded by a distributed lock) that
+ * replaces the cached page and stamps it with the caller's freshness tag.
  */
-function spawnBackgroundRegen({ freshKey, staleKey, lockKey, userId, params }) {
+function spawnBackgroundRegen({ cacheKey, cacheTag, lockKey, userId, params }) {
   setImmediate(async () => {
     const lockStart = Date.now();
     try {
@@ -1719,7 +1752,7 @@ function spawnBackgroundRegen({ freshKey, staleKey, lockKey, userId, params }) {
       }
       try {
         const { articles } = await computePersonalizedLight(params);
-        await writeLightCaches({ userId, freshKey, staleKey, articles });
+        await writeLightCache({ userId, cacheKey, cacheTag, articles });
         console.log(
           `♻️  pers-v2 light SWR regen done for ${userId} in ${Date.now() - lockStart}ms`
         );
@@ -2261,64 +2294,54 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const staleKey = lightStaleKey(userId, language, limit);
+    const cacheKey = lightCacheKey(userId, language, limit);
     const lockKey = lightLockKey(userId, language, limit);
 
-    // The stale tier's key doesn't depend on ctx, so it rides along with the
-    // ctx / stats / served-set reads instead of costing its own round trip.
-    const [ctx, stale] = await Promise.all([
+    // The cache key doesn't depend on ctx, so the cached page rides along
+    // with the ctx / stats / served-set reads: one round trip for all of it.
+    const [ctx, cachedRaw] = await Promise.all([
       loadPersonalizationInputs(userId, language),
-      forceRefresh ? null : redis.get(staleKey),
+      forceRefresh ? null : redis.get(cacheKey),
     ]);
 
-    // Fresh tier: rotates on user activity (stateHash) and every 10 min.
-    // Stale tier: same content, but no stateHash/slot — survives across
-    // rotations so we can serve last-known-result on cold miss and
-    // regenerate in the background.
+    // Rotates on user activity (stateHash) and every 10 min. A cached page
+    // carrying this exact tag is fresh; any other tag is last-known-result.
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
-    const freshKey = `articles_pers_v2_${userId}_${language}_${limit}_${stateHash}_${tenMinSlot}`;
+    const cacheTag = `${stateHash}_${tenMinSlot}`;
 
-    // Both tiers are written together and the stale tier outlives the fresh
-    // one (1h vs 10min), so no stale entry means no fresh entry either —
-    // a cold request skips the fresh lookup and goes straight to compute.
-    if (!forceRefresh && stale) {
+    if (cachedRaw) {
       try {
-        const cached = await redis.get(freshKey);
-        if (cached) {
-          console.log(`⚡ pers-v2 light fresh cache hit in ${Date.now() - startTime}ms`);
-          const parsed = JSON.parse(cached);
-          res.setHeader('X-Cache', 'fresh');
+        const cached = await unpackFeedPage(cachedRaw);
+        // An empty page (e.g. every cached article since deleted) is not
+        // worth serving from cache — fall through and compute.
+        if (cached && cached.articles.length > 0) {
+          const isFresh = cached.tag === cacheTag;
+          if (isFresh) {
+            console.log(`⚡ pers-v2 light fresh cache hit in ${Date.now() - startTime}ms`);
+          } else {
+            // SWR: serve last-known-result instantly, regenerate in background.
+            spawnBackgroundRegen({
+              cacheKey,
+              cacheTag,
+              lockKey,
+              userId,
+              params: { ctx, language, limit, forceRefresh: false },
+            });
+            console.log(
+              `📦 pers-v2 light SWR stale-hit in ${Date.now() - startTime}ms ` +
+              `(regen scheduled)`
+            );
+          }
+          res.setHeader('X-Cache', isFresh ? 'fresh' : 'stale');
           // Fire-and-forget: record served IDs so the next page excludes
           // them (P0-2 follow-up). Won't block the response.
-          recordServedIds(userId, parsed).catch(() => {});
-          return res.json(parsed);
+          recordServedIds(userId, cached.articles).catch(() => {});
+          return res.json(cached.articles);
         }
       } catch (err) {
-        console.error('⚠️ Redis get error (fresh):', err.message);
-      }
-
-      // SWR: serve last-known-result instantly, regenerate in background.
-      try {
-        if (stale) {
-          spawnBackgroundRegen({
-            freshKey,
-            staleKey,
-            lockKey,
-            userId,
-            params: { ctx, language, limit, forceRefresh: false },
-          });
-          console.log(
-            `📦 pers-v2 light SWR stale-hit in ${Date.now() - startTime}ms ` +
-            `(regen scheduled)`
-          );
-          const parsed = JSON.parse(stale);
-          res.setHeader('X-Cache', 'stale');
-          recordServedIds(userId, parsed).catch(() => {});
-          return res.json(parsed);
-        }
-      } catch (err) {
-        console.error('⚠️ Redis get error (stale):', err.message);
+        // Corrupt entry or Mongo hiccup while re-attaching content: compute.
+        console.error('⚠️ pers-v2 light cache read error:', err.message);
       }
     }
 
@@ -2368,7 +2391,7 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     // Kept out of the surrounding try so a failure here can't reach the
     // fallback below once headers are sent.
     Promise.resolve()
-      .then(() => writeLightCaches({ userId, freshKey, staleKey, articles: finalArticles }))
+      .then(() => writeLightCache({ userId, cacheKey, cacheTag, articles: finalArticles }))
       .catch((err) => console.error('⚠️ Redis set error:', err.message));
   } catch (error) {
     const errorTime = Date.now() - startTime;
@@ -2775,12 +2798,11 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
 
     if (!forceRefresh) {
       try {
-        const cached = await redis.get(cacheKey);
+        const cached = await unpackFeedPage(await redis.get(cacheKey));
         if (cached) {
           console.log(`⚡ pers-v2 fast cache hit in ${Date.now() - startTime}ms (page ${page})`);
-          const parsed = JSON.parse(cached);
-          recordServedIds(userId, parsed).catch(() => {});
-          return res.json(parsed);
+          recordServedIds(userId, cached.articles).catch(() => {});
+          return res.json(cached.articles);
         }
       } catch (err) {
         console.error('⚠️ Redis get error:', err.message);
@@ -2964,10 +2986,14 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
 
     // Not awaited — see /personalized-light: cache writes must not sit on
     // the response path.
-    Promise.all([
-      redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600),
-      trackUserCacheKey(userId, cacheKey),
-    ]).catch((err) => console.error('⚠️ Redis set error:', err.message));
+    packFeedPage(finalArticles)
+      .then((payload) =>
+        Promise.all([
+          redis.set(cacheKey, payload, 'EX', 600),
+          trackUserCacheKey(userId, cacheKey),
+        ])
+      )
+      .catch((err) => console.error('⚠️ Redis set error:', err.message));
 
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
@@ -3951,12 +3977,11 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
 
     if (!forceRefresh) {
       try {
-        const cached = await redis.get(cacheKey);
+        const cached = await unpackFeedPage(await redis.get(cacheKey));
         if (cached) {
           console.log(`⚡ pers-cat-v2 cache hit in ${Date.now() - startTime}ms (page ${page})`);
-          const parsed = JSON.parse(cached);
-          recordServedIds(supabaseId, parsed).catch(() => {});
-          return res.json(parsed);
+          recordServedIds(supabaseId, cached.articles).catch(() => {});
+          return res.json(cached.articles);
         }
       } catch (err) {
         console.error('⚠️ Redis get error:', err.message);
@@ -4124,13 +4149,17 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
 
     // Not awaited — see /personalized-light: cache writes must not sit on
     // the response path.
-    Promise.all([
-      redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600), // 10 min
-      // Cache key uses supabase_id, so track under that; also track under
-      // Mongo _id for any callers that still clear by Mongo id.
-      trackUserCacheKey(supabaseId, cacheKey),
-      mongoId ? trackUserCacheKey(mongoId.toString(), cacheKey) : null,
-    ]).catch((err) => console.error('⚠️ Redis set error:', err.message));
+    packFeedPage(finalArticles)
+      .then((payload) =>
+        Promise.all([
+          redis.set(cacheKey, payload, 'EX', 600), // 10 min
+          // Cache key uses supabase_id, so track under that; also track under
+          // Mongo _id for any callers that still clear by Mongo id.
+          trackUserCacheKey(supabaseId, cacheKey),
+          mongoId ? trackUserCacheKey(mongoId.toString(), cacheKey) : null,
+        ])
+      )
+      .catch((err) => console.error('⚠️ Redis set error:', err.message));
 
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
