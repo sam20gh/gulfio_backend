@@ -120,8 +120,12 @@ function userCacheIndexKey(userId) {
 async function trackUserCacheKey(userId, cacheKey) {
   if (!userId || !cacheKey) return;
   try {
-    await redis.sadd(userCacheIndexKey(userId), cacheKey);
-    await redis.expire(userCacheIndexKey(userId), USER_CACHE_INDEX_TTL);
+    // Issued together: ioredis writes both to the socket immediately, so
+    // this costs one network round trip instead of two.
+    await Promise.all([
+      redis.sadd(userCacheIndexKey(userId), cacheKey),
+      redis.expire(userCacheIndexKey(userId), USER_CACHE_INDEX_TTL),
+    ]);
   } catch (err) {
     // Non-fatal: cache tracking failure just falls back to TTL-based expiry.
     console.warn('⚠️ trackUserCacheKey error:', err.message);
@@ -401,8 +405,51 @@ const FULL_READ_SECONDS = 60;
  * Cached in Redis on a 15-minute slot, refreshed on miss. Computed from
  * articles published in the last 7 days for the given language.
  */
+const CAT_STATS_MEMO_TTL_MS = 15 * 60 * 1000;
+const catStatsMemo = new Map(); // lang -> { stats: Map, at: number, refreshing: boolean }
+
+/**
+ * In-process front for fetchCategoryEngagementStats. These stats are global
+ * per language and change slowly, so each instance keeps its own copy:
+ *   - fresh copy   -> returned with no I/O at all
+ *   - expired copy -> returned immediately, refreshed in the background
+ *   - no copy      -> loaded once (Redis, else the Mongo aggregation)
+ * Before this, every personalized request paid a Redis round trip for them,
+ * and the first request of each 15-min slot also waited on the 7-day
+ * aggregation (>1s for English).
+ *
+ * The returned Map is shared between requests — treat it as read-only.
+ */
 async function getCategoryEngagementStats(language) {
   const lang = (language || 'english').toLowerCase();
+  const memo = catStatsMemo.get(lang);
+  const now = Date.now();
+
+  if (memo && now - memo.at < CAT_STATS_MEMO_TTL_MS) return memo.stats;
+
+  if (memo) {
+    if (!memo.refreshing) {
+      memo.refreshing = true;
+      fetchCategoryEngagementStats(lang)
+        .then((stats) => {
+          if (stats) catStatsMemo.set(lang, { stats, at: Date.now(), refreshing: false });
+          else memo.refreshing = false;
+        })
+        .catch(() => {
+          memo.refreshing = false;
+        });
+    }
+    return memo.stats;
+  }
+
+  const stats = await fetchCategoryEngagementStats(lang);
+  if (!stats) return new Map(); // scorer falls back to tanh(rawEng/80)
+  catStatsMemo.set(lang, { stats, at: Date.now(), refreshing: false });
+  return stats;
+}
+
+/** Redis-then-Mongo loader. Returns null (not an empty Map) on failure so the caller never memoizes an error. */
+async function fetchCategoryEngagementStats(lang) {
   const fifteenMinSlot = Math.floor(Date.now() / (15 * 60 * 1000));
   const cacheKey = `cat_eng_stats_v1_${lang}_${fifteenMinSlot}`;
 
@@ -455,16 +502,16 @@ async function getCategoryEngagementStats(language) {
       stats[r._id] = { mean: r.mean || 0, stddev: r.stddev || 0 };
     }
 
-    try {
-      await redis.set(cacheKey, JSON.stringify(stats), 'EX', 900); // 15 min
-    } catch (err) {
-      console.warn('⚠️ getCategoryEngagementStats SET error:', err.message);
-    }
+    // Not awaited: sharing the result with other instances must not hold up
+    // the request that happened to compute it.
+    redis
+      .set(cacheKey, JSON.stringify(stats), 'EX', 900) // 15 min
+      .catch((err) => console.warn('⚠️ getCategoryEngagementStats SET error:', err.message));
 
     return new Map(Object.entries(stats));
   } catch (err) {
     console.warn('⚠️ getCategoryEngagementStats compute error:', err.message);
-    return new Map();
+    return null;
   }
 }
 
@@ -560,12 +607,34 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false } = {
 
   const ctx = await computeUserPersonalizationContext(userId);
   if (ctx) {
-    try {
-      await redis.set(cacheKey, JSON.stringify(serializeCtx(ctx)), 'EX', CTX_CACHE_TTL);
-      await trackUserCacheKey(userId, cacheKey);
-    } catch (err) {
-      console.warn(`⚠️ ctx cache SET error for ${userId}: ${err.message}`);
-    }
+    // Not awaited: the caller already has ctx in hand. Awaiting these cost
+    // three sequential Redis round trips (one carrying the whole serialized
+    // ctx) on every cache miss.
+    Promise.all([
+      redis.set(cacheKey, JSON.stringify(serializeCtx(ctx)), 'EX', CTX_CACHE_TTL),
+      trackUserCacheKey(userId, cacheKey),
+    ]).catch((err) => console.warn(`⚠️ ctx cache SET error for ${userId}: ${err.message}`));
+  }
+  return ctx;
+}
+
+/**
+ * Everything the personalized feed routes need before they can look at their
+ * own cache: user ctx, category engagement stats and the recently-served set.
+ * The three are independent, so they are fetched together — one network round
+ * trip to Redis instead of three in a row. Returns ctx (with categoryStats /
+ * servedIds / language attached) or null when the user has no Mongo profile.
+ */
+async function loadPersonalizationInputs(userId, language) {
+  const [ctx, categoryStats, servedIds] = await Promise.all([
+    loadUserPersonalizationContext(userId),
+    getCategoryEngagementStats(language),
+    getServedIds(userId),
+  ]);
+  if (ctx) {
+    ctx.language = language;
+    ctx.categoryStats = categoryStats;
+    ctx.servedIds = servedIds;
   }
   return ctx;
 }
@@ -1622,6 +1691,20 @@ function lightLockKey(userId, language, limit) {
 }
 
 /**
+ * Write a computed page-1 feed to both cache tiers. All four commands go out
+ * together (one round trip plus the payload upload) rather than one by one.
+ */
+function writeLightCaches({ userId, freshKey, staleKey, articles }) {
+  const payload = JSON.stringify(articles);
+  return Promise.all([
+    redis.set(freshKey, payload, 'EX', SWR_FRESH_TTL),
+    redis.set(staleKey, payload, 'EX', SWR_STALE_TTL),
+    trackUserCacheKey(userId, freshKey),
+    trackUserCacheKey(userId, staleKey),
+  ]);
+}
+
+/**
  * Acquire a distributed lock; returns true if we got it.
  * Spawn a background regeneration that writes to fresh + stale keys.
  */
@@ -1636,10 +1719,7 @@ function spawnBackgroundRegen({ freshKey, staleKey, lockKey, userId, params }) {
       }
       try {
         const { articles } = await computePersonalizedLight(params);
-        await redis.set(freshKey, JSON.stringify(articles), 'EX', SWR_FRESH_TTL);
-        await trackUserCacheKey(userId, freshKey);
-        await redis.set(staleKey, JSON.stringify(articles), 'EX', SWR_STALE_TTL);
-        await trackUserCacheKey(userId, staleKey);
+        await writeLightCaches({ userId, freshKey, staleKey, articles });
         console.log(
           `♻️  pers-v2 light SWR regen done for ${userId} in ${Date.now() - lockStart}ms`
         );
@@ -2181,12 +2261,15 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const ctx = await loadUserPersonalizationContext(userId);
-    if (ctx) {
-      ctx.language = language;
-      ctx.categoryStats = await getCategoryEngagementStats(language);
-      ctx.servedIds = await getServedIds(userId);
-    }
+    const staleKey = lightStaleKey(userId, language, limit);
+    const lockKey = lightLockKey(userId, language, limit);
+
+    // The stale tier's key doesn't depend on ctx, so it rides along with the
+    // ctx / stats / served-set reads instead of costing its own round trip.
+    const [ctx, stale] = await Promise.all([
+      loadPersonalizationInputs(userId, language),
+      forceRefresh ? null : redis.get(staleKey),
+    ]);
 
     // Fresh tier: rotates on user activity (stateHash) and every 10 min.
     // Stale tier: same content, but no stateHash/slot — survives across
@@ -2195,10 +2278,11 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
     const freshKey = `articles_pers_v2_${userId}_${language}_${limit}_${stateHash}_${tenMinSlot}`;
-    const staleKey = lightStaleKey(userId, language, limit);
-    const lockKey = lightLockKey(userId, language, limit);
 
-    if (!forceRefresh) {
+    // Both tiers are written together and the stale tier outlives the fresh
+    // one (1h vs 10min), so no stale entry means no fresh entry either —
+    // a cold request skips the fresh lookup and goes straight to compute.
+    if (!forceRefresh && stale) {
       try {
         const cached = await redis.get(freshKey);
         if (cached) {
@@ -2216,7 +2300,6 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
 
       // SWR: serve last-known-result instantly, regenerate in background.
       try {
-        const stale = await redis.get(staleKey);
         if (stale) {
           spawnBackgroundRegen({
             freshKey,
@@ -2251,15 +2334,6 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
       retrieval,
     } = await computePersonalizedLight({ ctx, language, limit, forceRefresh });
 
-    try {
-      await redis.set(freshKey, JSON.stringify(finalArticles), 'EX', SWR_FRESH_TTL);
-      await trackUserCacheKey(userId, freshKey);
-      await redis.set(staleKey, JSON.stringify(finalArticles), 'EX', SWR_STALE_TTL);
-      await trackUserCacheKey(userId, staleKey);
-    } catch (err) {
-      console.error('⚠️ Redis set error:', err.message);
-    }
-
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
     console.log(
@@ -2287,6 +2361,15 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     recordServedIds(userId, finalArticles).catch(() => {});
 
     res.json(finalArticles);
+
+    // Cache AFTER responding, and never awaited: the user already has their
+    // feed, and these writes used to add six sequential Redis round trips
+    // (two of them uploading the full ~100KB page) to every uncached request.
+    // Kept out of the surrounding try so a failure here can't reach the
+    // fallback below once headers are sent.
+    Promise.resolve()
+      .then(() => writeLightCaches({ userId, freshKey, staleKey, articles: finalArticles }))
+      .catch((err) => console.error('⚠️ Redis set error:', err.message));
   } catch (error) {
     const errorTime = Date.now() - startTime;
     console.error(`❌ pers-v2 light error in ${errorTime}ms:`, error);
@@ -2684,12 +2767,7 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const ctx = await loadUserPersonalizationContext(userId);
-    if (ctx) {
-      ctx.language = language;
-      ctx.categoryStats = await getCategoryEngagementStats(language);
-      ctx.servedIds = await getServedIds(userId);
-    }
+    const ctx = await loadPersonalizationInputs(userId, language);
 
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
@@ -2884,12 +2962,12 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
       isPersonalized: !!ctx?.hasSignal,
     });
 
-    try {
-      await redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600);
-      await trackUserCacheKey(userId, cacheKey);
-    } catch (err) {
-      console.error('⚠️ Redis set error:', err.message);
-    }
+    // Not awaited — see /personalized-light: cache writes must not sit on
+    // the response path.
+    Promise.all([
+      redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600),
+      trackUserCacheKey(userId, cacheKey),
+    ]).catch((err) => console.error('⚠️ Redis set error:', err.message));
 
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
@@ -3856,12 +3934,7 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const ctx = await loadUserPersonalizationContext(supabaseId);
-    if (ctx) {
-      ctx.language = language;
-      ctx.categoryStats = await getCategoryEngagementStats(language);
-      ctx.servedIds = await getServedIds(supabaseId);
-    }
+    const ctx = await loadPersonalizationInputs(supabaseId, language);
 
     // Refuse to serve a category the user has explicitly disliked — they
     // shouldn't be tapping it anyway, but if they do, return empty so the
@@ -4049,15 +4122,15 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
       isPersonalized: !!ctx?.hasSignal,
     });
 
-    try {
-      await redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600); // 10 min
+    // Not awaited — see /personalized-light: cache writes must not sit on
+    // the response path.
+    Promise.all([
+      redis.set(cacheKey, JSON.stringify(finalArticles), 'EX', 600), // 10 min
       // Cache key uses supabase_id, so track under that; also track under
       // Mongo _id for any callers that still clear by Mongo id.
-      await trackUserCacheKey(supabaseId, cacheKey);
-      if (mongoId) await trackUserCacheKey(mongoId.toString(), cacheKey);
-    } catch (err) {
-      console.error('⚠️ Redis set error:', err.message);
-    }
+      trackUserCacheKey(supabaseId, cacheKey),
+      mongoId ? trackUserCacheKey(mongoId.toString(), cacheKey) : null,
+    ]).catch((err) => console.error('⚠️ Redis set error:', err.message));
 
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
