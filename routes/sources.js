@@ -43,33 +43,59 @@ router.get('/public', async (req, res) => {
 });
 
 // Public read: the app lists sources for signed-out readers too (it used to need the admin key).
+//
+// The app calls this on every launch, so the answer is cached in memory. It used to run a
+// Source.find plus a count aggregation across every article on each request.
+//  - default:      full documents + articleCount (what older app builds expect)
+//  - ?fields=app:  only what the app reads off a source — no scraper selectors, no bio text,
+//                  and no article-count aggregation (the app takes counts from other endpoints)
+const APP_SOURCE_FIELDS = '_id name groupName icon category language followers';
+const APP_SOURCES_TTL_MS = 10 * 60 * 1000;
+let appSourcesCache = { full: { at: 0, data: null }, slim: { at: 0, data: null } };
+const invalidateAppSourcesCache = () => {
+    appSourcesCache = { full: { at: 0, data: null }, slim: { at: 0, data: null } };
+};
+
+async function loadSlimSources() {
+    return Source.find({ status: { $ne: 'blocked' } }).select(APP_SOURCE_FIELDS).lean();
+}
+
+async function loadFullSources() {
+    const sources = await Source.find({ status: { $ne: 'blocked' } }).select(PRIVATE_SOURCE_FIELDS);
+
+    // Get article counts for each source
+    const sourceIds = sources.map(s => s._id);
+    const articleCounts = await Article.aggregate([
+        { $match: { sourceId: { $in: sourceIds } } },
+        { $group: { _id: '$sourceId', count: { $sum: 1 } } }
+    ]);
+
+    // Create a map for quick lookup
+    const countMap = {};
+    articleCounts.forEach(item => {
+        countMap[item._id.toString()] = item.count;
+    });
+
+    // Add article count to each source
+    return sources.map(source => {
+        const sourceObj = source.toObject();
+        sourceObj.articleCount = countMap[source._id.toString()] || 0;
+        return sourceObj;
+    });
+}
+
 router.get('/', optionalAuth, async (req, res) => {
     try {
-        const sources = await Source.find({ status: { $ne: 'blocked' } }).select(PRIVATE_SOURCE_FIELDS);
-
-        // Get article counts for each source
-        const sourceIds = sources.map(s => s._id);
-        const articleCounts = await Article.aggregate([
-            { $match: { sourceId: { $in: sourceIds } } },
-            { $group: { _id: '$sourceId', count: { $sum: 1 } } }
-        ]);
-
-        // Create a map for quick lookup
-        const countMap = {};
-        articleCounts.forEach(item => {
-            countMap[item._id.toString()] = item.count;
-        });
-
-        // Add article count to each source
-        const sourcesWithCounts = sources.map(source => {
-            const sourceObj = source.toObject();
-            sourceObj.articleCount = countMap[source._id.toString()] || 0;
-            return sourceObj;
-        });
-
-        res.json(sourcesWithCounts);
+        const variant = req.query.fields === 'app' ? 'slim' : 'full';
+        const cached = appSourcesCache[variant];
+        if (!cached.data || Date.now() - cached.at > APP_SOURCES_TTL_MS) {
+            const data = variant === 'slim' ? await loadSlimSources() : await loadFullSources();
+            appSourcesCache[variant] = { at: Date.now(), data };
+        }
+        res.set('Cache-Control', 'public, max-age=300');
+        res.json(appSourcesCache[variant].data);
     } catch (err) {
-        console.error('Error fetching sources with article counts:', err);
+        console.error('Error fetching sources:', err);
         res.status(500).json({ message: err.message });
     }
 });
@@ -80,6 +106,7 @@ router.post('/', requireAdmin, async (req, res) => {
         const newSource = new Source(req.body);
         await newSource.save();
         await invalidateSourceCache(); // Clear cache when source added
+        invalidateAppSourcesCache();
         res.status(201).json(newSource);
     } catch (err) {
         res.status(400).json({ message: err.message });
@@ -90,6 +117,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
         const updated = await Source.findByIdAndUpdate(req.params.id, req.body, { new: true });
         if (!updated) return res.status(404).json({ message: 'Source not found' });
         await invalidateSourceCache(); // Clear cache when source updated
+        invalidateAppSourcesCache();
         res.json(updated);
     } catch (err) {
         res.status(400).json({ message: err.message });
@@ -100,6 +128,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
         const deleted = await Source.findByIdAndDelete(req.params.id);
         if (!deleted) return res.status(404).json({ message: 'Source not found' });
         await invalidateSourceCache(); // Clear cache when source deleted
+        invalidateAppSourcesCache();
         res.json({ message: 'Source deleted' });
     } catch (err) {
         res.status(500).json({ message: err.message });
