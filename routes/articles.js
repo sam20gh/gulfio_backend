@@ -14,6 +14,7 @@ const ensureMongoUser = require('../middleware/ensureMongoUser');
 const { requireStudio, requireAdmin, assertSource } = require('../middleware/studioAuth');
 const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
+const { createSwrMemo } = require('../utils/swrMemo');
 const { getDeepSeekEmbedding } = require('../utils/deepseek');
 const { fromVector, toVector } = require('../utils/vector');
 const { searchArticles, findInContent } = require('../utils/atlasSearch');
@@ -1797,12 +1798,22 @@ async function warmArticleCountCache() {
 }
 
 /**
- * P2-3: pre-warmed "recent articles" cache. The frontend uses this as
- * a fast fallback when personalized takes too long (cold Cloud Run,
- * stale-tier miss). One Mongo query per language every 5 minutes;
- * served from Redis in <5ms.
+ * P2-3: "recent articles" list. The app uses it as a fast fallback when the
+ * personalized feed takes too long (cold Cloud Run, slow network).
+ *
+ * The list is identical for every reader of a language, so each instance
+ * keeps it in memory (utils/swrMemo.js) instead of in Redis. Redis sits
+ * ~230 ms away: a "hit" there cost ~370 ms for the ~130 KB entry, and a miss
+ * cost ~1.4 s because the handler awaited writing that entry back before
+ * responding. Only English and Arabic were ever pre-warmed, so Farsi and
+ * Urdu readers took the miss path almost every time. The Mongo query behind
+ * it takes ~40 ms.
  */
-const RECENT_CACHE_TTL = 300; // 5 min
+const RECENT_FRESH_MS = 5 * 60 * 1000; // serve from memory, no I/O
+// Past the fresh window a copy is still served while it reloads in the
+// background, but not forever: after this it is reloaded inline (~50-100 ms)
+// so an instance that sat idle can't hand out an hours-old "recent" list.
+const RECENT_MAX_STALE_MS = 30 * 60 * 1000;
 const RECENT_LIMIT = 30;
 // Fetch a wider pool than we serve so interleaveBySourceGroup has material
 // to diversify with. A scraper cron that just dumped 25 articles from one
@@ -1811,84 +1822,93 @@ const RECENT_LIMIT = 30;
 // on cold starts, so it must not cluster.
 const RECENT_CANDIDATES = 90;
 const RECENT_INTERLEAVE_OPTS = { minGap: 3, perGroupCap: 3, fill: true };
+// Every language the app offers. Others still work, loaded on first request.
+const RECENT_WARM_LANGUAGES = ['english', 'arabic', 'farsi', 'urdu'];
 
-function recentCacheKey(language) {
-  return `articles_recent_v1_${language}`;
+async function loadRecentArticles(language) {
+  const recent = await Article.aggregate([
+    {
+      $match: {
+        language,
+        publishedAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
+      },
+    },
+    { $sort: { publishedAt: -1 } },
+    { $limit: RECENT_CANDIDATES },
+    {
+      $lookup: {
+        from: 'sources',
+        localField: 'sourceId',
+        foreignField: '_id',
+        as: 'source',
+        pipeline: [
+          { $match: { status: { $ne: 'blocked' } } },
+          { $project: { groupName: 1, name: 1, icon: 1, quality_score: 1 } },
+        ],
+      },
+    },
+    { $match: { 'source.0': { $exists: true } } },
+    {
+      $addFields: {
+        sourceGroupName: { $arrayElemAt: ['$source.groupName', 0] },
+        sourceName: { $arrayElemAt: ['$source.name', 0] },
+        sourceIcon: { $arrayElemAt: ['$source.icon', 0] },
+        sourceQualityScore: { $arrayElemAt: ['$source.quality_score', 0] },
+      },
+    },
+    {
+      $project: {
+        title: 1,
+        content: 1,
+        contentFormat: 1,
+        url: 1,
+        category: 1,
+        publishedAt: 1,
+        image: 1,
+        viewCount: 1,
+        likes: 1,
+        dislikes: 1,
+        commentCount: 1,
+        sourceId: 1,
+        sourceName: 1,
+        sourceIcon: 1,
+        sourceGroupName: 1,
+        language: 1,
+      },
+    },
+  ]);
+  // Diversify at load time — the request path stays a pure memory read.
+  return interleaveBySourceGroup(recent, RECENT_INTERLEAVE_OPTS).slice(0, RECENT_LIMIT);
 }
 
+const recentMemo = createSwrMemo({
+  load: loadRecentArticles,
+  ttlMs: RECENT_FRESH_MS,
+  maxStaleMs: RECENT_MAX_STALE_MS,
+  // `language` comes straight from the query string of a public endpoint.
+  maxEntries: 12,
+});
+
 async function warmRecentArticlesCache() {
-  try {
-    for (const lang of COMMON_LANGUAGES) {
-      const recent = await Article.aggregate([
-        {
-          $match: {
-            language: lang,
-            publishedAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
-          },
-        },
-        { $sort: { publishedAt: -1 } },
-        { $limit: RECENT_CANDIDATES },
-        {
-          $lookup: {
-            from: 'sources',
-            localField: 'sourceId',
-            foreignField: '_id',
-            as: 'source',
-            pipeline: [
-              { $match: { status: { $ne: 'blocked' } } },
-              { $project: { groupName: 1, name: 1, icon: 1, quality_score: 1 } },
-            ],
-          },
-        },
-        { $match: { 'source.0': { $exists: true } } },
-        {
-          $addFields: {
-            sourceGroupName: { $arrayElemAt: ['$source.groupName', 0] },
-            sourceName: { $arrayElemAt: ['$source.name', 0] },
-            sourceIcon: { $arrayElemAt: ['$source.icon', 0] },
-            sourceQualityScore: { $arrayElemAt: ['$source.quality_score', 0] },
-          },
-        },
-        {
-          $project: {
-            title: 1,
-            content: 1,
-            contentFormat: 1,
-            url: 1,
-            category: 1,
-            publishedAt: 1,
-            image: 1,
-            viewCount: 1,
-            likes: 1,
-            dislikes: 1,
-            commentCount: 1,
-            sourceId: 1,
-            sourceName: 1,
-            sourceIcon: 1,
-            sourceGroupName: 1,
-            language: 1,
-          },
-        },
-      ]);
-      // Diversify at warm time — the request path stays a pure Redis read.
-      const diversified = interleaveBySourceGroup(recent, RECENT_INTERLEAVE_OPTS)
-        .slice(0, RECENT_LIMIT);
-      await redis.set(recentCacheKey(lang), JSON.stringify(diversified), 'EX', RECENT_CACHE_TTL);
-    }
-    // Don't log on every refresh — too chatty.
-  } catch (err) {
-    console.error('⚠️ warmRecentArticlesCache failed:', err.message);
-  }
+  await Promise.all(
+    RECENT_WARM_LANGUAGES.map((lang) =>
+      recentMemo.refresh(lang).catch((err) => {
+        console.error(`⚠️ warmRecentArticlesCache(${lang}) failed:`, err.message);
+      })
+    )
+  );
 }
 
 // Warm cache on startup (after 30 seconds to let DB connect)
 setTimeout(warmArticleCountCache, 30000);
-setTimeout(warmRecentArticlesCache, 30000);
+// Routes are only loaded once Mongo is connected (server-working.js), so the
+// recent lists can load right away, while the instance still has startup CPU.
+setImmediate(warmRecentArticlesCache);
 
 // Refresh cache every 15 minutes
 setInterval(warmArticleCountCache, COUNT_CACHE_TTL * 1000);
-// Refresh recent cache slightly before TTL so reads never miss
-setInterval(warmRecentArticlesCache, (RECENT_CACHE_TTL - 30) * 1000);
+// Reload the recent lists slightly before they go stale so reads stay fresh
+setInterval(warmRecentArticlesCache, RECENT_FRESH_MS - 30 * 1000);
 
 // Import Source model for following feed
 const Source = require('../models/Source');
@@ -1898,95 +1918,25 @@ const Source = require('../models/Source');
 /**
  * GET /api/articles/recent (P2-3)
  *
- * Pre-warmed list of recent articles in the requested language. Served
- * entirely from Redis (<5ms). Used by the frontend as an optimistic
- * fallback when the personalized fetch takes too long — paint
- * something usable in under a second, swap to personalized when it
- * arrives.
+ * Recent articles in the requested language, served from this instance's
+ * memory (see recentMemo above). Used by the app as an optimistic fallback
+ * when the personalized fetch takes too long — paint something usable in
+ * under a second, swap to personalized when it arrives.
+ *
+ * X-Cache: hit (fresh copy) | stale (served, reloading in the background) |
+ * miss (loaded from Mongo for this request).
  *
  * Public, no JWT required. Safe to call from cold-start guest
  * sessions.
  */
 articleRouter.get('/recent', async (req, res) => {
   try {
-    const language = (req.query.language || 'english').toLowerCase();
+    const language = String(req.query.language || 'english').toLowerCase();
     const limit = Math.min(Math.max(1, parseInt(req.query.limit) || 20), RECENT_LIMIT);
 
-    try {
-      const cached = await redis.get(recentCacheKey(language));
-      if (cached) {
-        const articles = JSON.parse(cached).slice(0, limit);
-        res.setHeader('X-Cache', 'hit');
-        return res.json(articles);
-      }
-    } catch (err) {
-      // Fall through to direct query
-    }
-
-    // Cache miss (cold boot before warmer ran, or unsupported language).
-    // Compute inline once; the interval will keep it warm afterward.
-    const recent = await Article.aggregate([
-      {
-        $match: {
-          language,
-          publishedAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
-        },
-      },
-      { $sort: { publishedAt: -1 } },
-      { $limit: RECENT_CANDIDATES },
-      {
-        $lookup: {
-          from: 'sources',
-          localField: 'sourceId',
-          foreignField: '_id',
-          as: 'source',
-          pipeline: [
-            { $match: { status: { $ne: 'blocked' } } },
-            { $project: { groupName: 1, name: 1, icon: 1, quality_score: 1 } },
-          ],
-        },
-      },
-      { $match: { 'source.0': { $exists: true } } },
-      {
-        $addFields: {
-          sourceGroupName: { $arrayElemAt: ['$source.groupName', 0] },
-          sourceName: { $arrayElemAt: ['$source.name', 0] },
-          sourceIcon: { $arrayElemAt: ['$source.icon', 0] },
-          sourceQualityScore: { $arrayElemAt: ['$source.quality_score', 0] },
-        },
-      },
-      {
-        $project: {
-          title: 1,
-          content: 1,
-          contentFormat: 1,
-          url: 1,
-          category: 1,
-          publishedAt: 1,
-          image: 1,
-          viewCount: 1,
-          likes: 1,
-          dislikes: 1,
-          commentCount: 1,
-          sourceId: 1,
-          sourceName: 1,
-          sourceIcon: 1,
-          sourceGroupName: 1,
-          language: 1,
-        },
-      },
-    ]);
-    // Same warm-time diversification as warmRecentArticlesCache — cache the
-    // full diversified list, serve the requested slice.
-    const diversified = interleaveBySourceGroup(recent, RECENT_INTERLEAVE_OPTS)
-      .slice(0, RECENT_LIMIT);
-    try {
-      await redis.set(recentCacheKey(language), JSON.stringify(diversified), 'EX', RECENT_CACHE_TTL);
-    } catch (err) {
-      // Non-fatal
-    }
-    res.setHeader('X-Cache', 'miss');
-    return res.json(diversified.slice(0, limit));
+    const { value: articles, state } = await recentMemo.get(language);
+    res.setHeader('X-Cache', state === 'fresh' ? 'hit' : state);
+    return res.json(articles.slice(0, limit));
   } catch (error) {
     console.error('❌ /articles/recent error:', error);
     return res.status(500).json({ error: 'recent error', message: error.message });
