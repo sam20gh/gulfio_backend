@@ -137,15 +137,34 @@ app.get('/db-test', async (req, res) => {
     }
 });
 
-// Start server immediately
+// Open the port only once the app can serve: Mongo connected (or given up
+// on) and every route mounted.
+//
+// This used to listen first and initialize afterwards. Cloud Run treats an
+// open port as "started": it begins routing traffic, and it throttles the
+// instance's CPU whenever no request is in flight. So the Mongo connection
+// and route loading crawled along on a throttled CPU (30s to 2+ minutes on
+// real deploys) while every /api request in the meantime got Express's 404,
+// on each deploy and each scale-up. Initializing first keeps the instance in
+// its startup phase (full CPU, startup boost, no traffic) until it is ready;
+// the service's TCP startup probe allows 240s for that.
 const PORT = process.env.PORT || 8080;
 const HOST = process.env.HOST || '0.0.0.0';
 
-const server = app.listen(PORT, HOST, () => {
-    console.log(`✅ Server running on ${HOST}:${PORT}`);
+let server = null;
 
-    // Initialize everything after server starts
-    setTimeout(initializeApp, 1000);
+async function start() {
+    // Never rejects: on a Mongo failure it still loads routes (degraded).
+    await initializeApp();
+
+    server = app.listen(PORT, HOST, () => {
+        console.log(`✅ Server running on ${HOST}:${PORT}`);
+    });
+}
+
+start().catch((error) => {
+    console.error('❌ Server failed to start:', error);
+    process.exit(1);
 });
 
 async function initializeApp() {
@@ -405,6 +424,8 @@ async function initializeOptimizations() {
 // Handle graceful shutdown
 process.on('SIGTERM', () => {
     console.log('🛑 SIGTERM received, shutting down gracefully...');
+    // Still starting up: nothing is listening yet, so there is nothing to drain.
+    if (!server) process.exit(0);
     server.close(() => {
         console.log('✅ Server closed');
         process.exit(0);
