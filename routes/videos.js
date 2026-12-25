@@ -159,8 +159,10 @@ const {
 } = process.env;
 
 // Debug storage configuration - prefer AWS S3 over R2 (since most reels are in S3)
-const isUsingAWS = AWS_S3_REGION && AWS_S3_BUCKET && AWS_ACCESS_KEY_ID && AWS_SECRET_ACCESS_KEY;
-const isUsingR2 = R2_ENDPOINT && R2_ACCESS_KEY && R2_SECRET_KEY && R2_BUCKET;
+// Coerced to booleans on purpose: `a && b && secret` evaluates to the secret
+// itself, and these two values are printed in the startup log below.
+const isUsingAWS = !!(AWS_S3_REGION && AWS_S3_BUCKET && AWS_ACCESS_KEY_ID && AWS_SECRET_ACCESS_KEY);
+const isUsingR2 = !!(R2_ENDPOINT && R2_ACCESS_KEY && R2_SECRET_KEY && R2_BUCKET);
 
 console.log('🔧 Storage Configuration Debug:', {
     r2: {
