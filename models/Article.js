@@ -74,13 +74,12 @@ ArticleSchema.index({ publishedAt: -1 });
 // index was dead (0 ops). Use the compound { language: 1, category: 1, publishedAt: -1 }
 // (defined via the perf-index script) instead. Removed so autoIndex won't recreate it.
 
-// Add index for sourceId filtering
-ArticleSchema.index({ sourceId: 1 });
-
-// "Latest stories from one source" (article page: more from this source).
-// Without it the query reads hundreds to thousands of full documents for a
-// source that posts rarely. Built in prod by scripts/createSourceDateIndex.js;
-// declared here so it is recorded with the schema and never looks like a stray.
+// Stories by source, newest first. Serves "latest stories from one source"
+// (article page: more from this source) by reading exactly the stories it
+// returns, and every plain sourceId lookup or count through its prefix — which
+// is why the old single-field { sourceId: 1 } index is gone (dropped in prod,
+// and removed here so autoIndex won't recreate it).
+// Built in prod by scripts/createSourceDateIndex.js.
 ArticleSchema.index({ sourceId: 1, publishedAt: -1 });
 
 // Add index for breaking news queries (Phase 3.3)

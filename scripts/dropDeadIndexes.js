@@ -9,7 +9,7 @@
 //   - Drops are fast metadata ops in WiredTiger (no collection scan).
 //   - Creates replacement indexes BEFORE dropping the originals they replace.
 //
-// NOTE: Some of these (reels.embedding_1/embedding_pca_1, articles.category_1) are
+// NOTE: Some of these (reels.embedding_1/embedding_pca_1, articles.category_1, articles.sourceId_1) are
 // schema-defined and will be RECREATED on next app boot unless the schema is also
 // edited (done in models/Reel.js & models/Article.js) or autoIndex is disabled.
 //
@@ -55,7 +55,10 @@ const DROP = {
         // it backs the /personalized fast-fallback sort {publishedAt:-1, viewCount:-1}.
         'category_1_publishedAt_-1',                      // dead
         'category_1_language_1_publishedAt_-1',           // dead (used twin: language_1_category_1_publishedAt_-1)
-        'sourceId_1_publishedAt_-1',                      // dead (sourceId_1 kept separately)
+        // sourceId_1_publishedAt_-1 was on this list while nothing queried by source and
+        // date. It was rebuilt on 2026-12-26 for the article page's "more from this
+        // source" list (scripts/createSourceDateIndex.js) — do NOT drop it again.
+        'sourceId_1',                                     // redundant: a prefix of sourceId_1_publishedAt_-1 (also removed from schema)
         'language_1_viewCount_-1_publishedAt_-1',         // dead
         'language_sourceGroupName_publishedAt',           // dead (from create-performance-indexes.js)
         'viewCount_-1_publishedAt_-1',                    // dead
