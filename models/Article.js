@@ -77,6 +77,12 @@ ArticleSchema.index({ publishedAt: -1 });
 // Add index for sourceId filtering
 ArticleSchema.index({ sourceId: 1 });
 
+// "Latest stories from one source" (article page: more from this source).
+// Without it the query reads hundreds to thousands of full documents for a
+// source that posts rarely. Built in prod by scripts/createSourceDateIndex.js;
+// declared here so it is recorded with the schema and never looks like a stray.
+ArticleSchema.index({ sourceId: 1, publishedAt: -1 });
+
 // Add index for breaking news queries (Phase 3.3)
 ArticleSchema.index({ isBreakingNews: 1, publishedAt: -1 });
 
