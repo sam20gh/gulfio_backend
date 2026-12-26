@@ -10,10 +10,14 @@
  *   perPage      only the first N stories of a page are considered
  *   perHour      generations started per rolling hour (per instance)
  *   concurrency  generations running at once
- *   maxQueue     stories waiting; beyond this, new ones are dropped
+ *   maxQueue     stories waiting; beyond this, the oldest are dropped
  *   failureLimit consecutive failures before pausing for `pauseMs`
  *                (the LLM account running out of credit must not turn into
  *                a stream of failing calls)
+ *
+ * The newest page goes to the front of the queue, in feed order: its stories
+ * are the ones on a reader's screen right now, while an older page may
+ * already have been replaced by a refresh.
  *
  * `enqueue` never throws and never waits: it is called on the way out of a
  * feed response.
@@ -28,7 +32,7 @@ function createPollPrewarmer({
   generate, // async (id: string) => true when nothing is left to do for the story, false when generation failed
   perPage = 12,
   perHour = 200,
-  concurrency = 2,
+  concurrency = 6,
   maxQueue = 40,
   rememberMax = 5000,
   retryAfterMs = 10 * 60 * 1000,
@@ -149,16 +153,21 @@ function createPollPrewarmer({
         .then(() => findExisting(fresh))
         .then((existing) => {
           const have = new Set([...(existing || [])].map(String));
+          const missing = [];
           for (const id of fresh) {
             if (have.has(id)) {
               reserved.delete(id);
               remember(id, NEVER_AGAIN);
-            } else if (queue.length >= maxQueue) {
-              reserved.delete(id);
-              emit('dropped', { reason: 'full', count: 1 });
             } else {
-              queue.push(id);
+              missing.push(id);
             }
+          }
+          // Newest page first; what no longer fits falls off the old end.
+          queue.unshift(...missing);
+          if (queue.length > maxQueue) {
+            const dropped = queue.splice(maxQueue);
+            dropped.forEach((id) => reserved.delete(id));
+            emit('dropped', { reason: 'full', count: dropped.length });
           }
         })
         .catch((err) => {

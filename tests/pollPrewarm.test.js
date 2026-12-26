@@ -153,11 +153,49 @@ function makeWorld({ existing = [], fail = () => false, hold = false, lookupFail
     await tick();
     await tick();
     assert(q.stats().waiting === 15, 'the queue is bounded');
-    assert(w.events.filter((e) => e.name === 'dropped' && e.reason === 'full').length === 8, 'stories that do not fit are dropped, not queued');
+    const full = w.events.filter((e) => e.name === 'dropped' && e.reason === 'full');
+    assert(full.length === 1 && full[0].count === 8, 'what does not fit is dropped in one go');
     await drain(w, q);
-    const later = q.enqueue(ids(100, 12));
+    assert(ids(100, 12).every((x) => w.generated.includes(x)), 'the newest page is kept in full');
+    assert(w.generated.length === 16 && ids(5, 8).every((x) => !w.generated.includes(x)), 'the oldest waiting stories are the ones dropped');
+    const later = q.enqueue(ids(1, 12));
     await drain(w, q);
-    assert(later === 8 && w.generated.length === 24, 'dropped stories are taken on a later page');
+    assert(later === 8 && w.generated.length === 24, 'dropped stories are taken when their page is offered again');
+  }
+
+  console.log('order');
+  {
+    const w = makeWorld({ hold: true });
+    const q = createPollPrewarmer({ ...w.deps, concurrency: 1 });
+    q.enqueue(ids(1, 4)); // an older page…
+    await tick();
+    await tick();
+    q.enqueue(ids(100, 4)); // …replaced by a refresh while its first story is generating
+    await drain(w, q);
+    assert(w.generated.join() === [id(1), ...ids(100, 4), ...ids(2, 3)].join(), 'the newest page jumps the queue, in feed order, without interrupting what is running');
+  }
+  {
+    const w = makeWorld({ hold: true, existing: [id(101)] });
+    const q = createPollPrewarmer({ ...w.deps, concurrency: 1 });
+    q.enqueue(ids(1, 3));
+    await tick();
+    await tick();
+    q.enqueue(ids(100, 3));
+    await tick();
+    await tick();
+    q.enqueue(ids(200, 2));
+    await drain(w, q);
+    assert(w.generated.join() === [id(1), id(200), id(201), id(100), id(102), id(2), id(3)].join(), 'three pages: latest first, then the one before, then the oldest');
+  }
+  {
+    const w = makeWorld({ hold: true });
+    const q = createPollPrewarmer({ ...w.deps });
+    q.enqueue(ids(1, 12));
+    await tick();
+    await tick();
+    assert(q.stats().active === 6 && q.stats().waiting === 6, 'six generations run at once by default');
+    await drain(w, q);
+    assert(w.peak === 6 && w.generated.length === 12, 'and never more than six');
   }
 
   console.log('failures');

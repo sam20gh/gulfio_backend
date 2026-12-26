@@ -2306,7 +2306,7 @@ const pollPrewarmer = createPollPrewarmer({
   generate: pollService.pregeneratePoll,
   perPage: 12,
   perHour: 200,
-  concurrency: 2,
+  concurrency: 6,
   onEvent: (name, detail) => {
     if (name === 'paused') {
       console.warn('⚠️ poll pre-generation paused for 10 minutes after repeated failures');
