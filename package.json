@@ -52,6 +52,7 @@
     "test:step-timer": "node tests/stepTimer.test.js",
     "test:interleave": "node tests/sourceInterleave.test.js",
     "test:startup-prep": "node tests/startupPrep.test.js",
+    "test:pool-variety": "node tests/poolVariety.test.js",
     "add-indexes": "node scripts/addMongoIndexes.js",
     "add-user-follow-index": "node scripts/addUserFollowIndex.js",
     "precompute-recommendations": "node scripts/precomputeRecommendations.js",

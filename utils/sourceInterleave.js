@@ -24,38 +24,96 @@
  * (low-volume languages, small fallback queries) would otherwise return a
  * visibly short page; clustered items at the bottom beat missing items.
  *
+ * `isDemoted` marks articles the reader asked to see less of (muted
+ * sources). Spacing looks for "a different source", which used to pull those
+ * articles up past everything it had to hold back: a pool of one followed
+ * source plus three muted ones put the muted ones in slots 3, 4, 5 and 7 of
+ * the first page, far above where their penalised score ranked them. A
+ * demoted article is now never placed ahead of a better-ranked ordinary
+ * article that is still going to come out — one waiting for its gap, or,
+ * with `fill`, one over its cap (it comes out in the tail). A demoted
+ * article that outranks them is placed as usual, so a strong story from a
+ * muted source still shows.
+ *
+ * Without `fill` a page can depend on demoted articles to keep the gap (two
+ * sources cannot alternate at gap 2). When a round places nothing and a
+ * demoted article was only waiting its turn, the best such article is let
+ * through and placement carries on. With `fill` the tail pads the page in
+ * rank order instead.
+ *
+ * Holding demoted articles back can still place fewer articles in total:
+ * once the ordinary sources reach their cap there may be nothing left to
+ * space the demoted ones with. `interleaveForPage` covers that for pages
+ * built without `fill`.
+ *
  * Cost: one O(n) scan per round. A round places at least one article and no
  * group is placed past its cap, so there are at most cap × groups rounds
- * (a few dozen); a varied pool finishes in one or two. Well under a
- * millisecond at feed pool sizes (n ≤ ~500).
+ * (a few dozen; twice that when demoted articles are let through one at a
+ * time); a varied pool finishes in one or two. Well under a millisecond at
+ * feed pool sizes (n ≤ ~500).
  *
  * @param {object[]} scored - articles, best first; not modified
+ * @param {object} [options]
+ * @param {(article: object) => boolean} [options.isDemoted]
  * @returns {object[]} a new array (or `scored` itself when it is empty/missing)
  */
-function interleaveBySourceGroup(scored, { minGap = 2, perGroupCap = 8, fill = false } = {}) {
+function groupOf(a) {
+  return a.sourceGroupName || (a.sourceId ? a.sourceId.toString() : 'unknown');
+}
+
+function interleaveBySourceGroup(
+  scored,
+  { minGap = 2, perGroupCap = 8, fill = false, isDemoted = null } = {}
+) {
   if (!scored?.length) return scored;
 
   const groupCount = new Map();
   const lastIdx = new Map();
   const out = [];
+  const demoted = typeof isDemoted === 'function' ? isDemoted : null;
 
-  const groupOf = (a) =>
-    a.sourceGroupName || (a.sourceId ? a.sourceId.toString() : 'unknown');
+  // With fill, an ordinary article dropped for its cap still comes out (in
+  // the tail), so every demoted article ranked below it stays behind it for
+  // good. Remembered as the best rank at which that happened.
+  const rankOf = demoted ? new Map(scored.map((a, i) => [a, i])) : null;
+  let cappedOrdinaryRank = Infinity;
+  let letOneThrough = false;
 
   let waiting = scored;
   while (waiting.length > 0) {
     const stillWaiting = [];
     let placed = 0;
+    let heldBack = 0;
+    // Set once a better-ranked ordinary article in this round has to wait.
+    let ordinaryWaiting = false;
 
     for (const a of waiting) {
       const g = groupOf(a);
+      const isDem = demoted ? !!demoted(a) : false;
+
       // Over the cap: never placeable, so it leaves the waiting list.
-      if ((groupCount.get(g) || 0) >= perGroupCap) continue;
+      if ((groupCount.get(g) || 0) >= perGroupCap) {
+        if (demoted && fill && !isDem) {
+          cappedOrdinaryRank = Math.min(cappedOrdinaryRank, rankOf.get(a));
+        }
+        continue;
+      }
 
       const last = lastIdx.get(g);
       if (last !== undefined && out.length - 1 - last < minGap) {
+        if (!isDem) ordinaryWaiting = true;
         stillWaiting.push(a);
         continue;
+      }
+
+      if (isDem && (ordinaryWaiting || rankOf.get(a) > cappedOrdinaryRank)) {
+        if (letOneThrough) {
+          letOneThrough = false;
+        } else {
+          heldBack++;
+          stillWaiting.push(a);
+          continue;
+        }
       }
 
       out.push(a);
@@ -64,8 +122,17 @@ function interleaveBySourceGroup(scored, { minGap = 2, perGroupCap = 8, fill = f
       placed++;
     }
 
-    // Nothing fit this round, so nothing will fit in the next one either.
-    if (placed === 0) break;
+    if (placed === 0) {
+      // Only demoted articles can move things on. Without fill, let the best
+      // one through and carry on; with fill the tail pads the page instead.
+      if (heldBack > 0 && !fill && !letOneThrough) {
+        letOneThrough = true;
+        waiting = stillWaiting;
+        continue;
+      }
+      // Nothing fit this round, so nothing will fit in the next one either.
+      break;
+    }
     waiting = stillWaiting;
   }
 
@@ -79,4 +146,22 @@ function interleaveBySourceGroup(scored, { minGap = 2, perGroupCap = 8, fill = f
   return out;
 }
 
-module.exports = { interleaveBySourceGroup };
+/**
+ * Interleave for a page of `limit` articles built without `fill`: demote
+ * muted sources, but never at the price of a shorter page. If holding them
+ * back leaves the page short and the plain spacing would have placed more,
+ * the plain result is used.
+ *
+ * @param {object[]} scored - articles, best first; not modified
+ * @param {number} limit - page size
+ * @param {object} [options] - as for interleaveBySourceGroup
+ */
+function interleaveForPage(scored, limit, options = {}) {
+  const out = interleaveBySourceGroup(scored, options);
+  if (typeof options.isDemoted !== 'function' || !out || out.length >= limit) return out;
+  const { isDemoted, ...plainOptions } = options;
+  const plain = interleaveBySourceGroup(scored, plainOptions);
+  return plain.length > out.length ? plain : out;
+}
+
+module.exports = { interleaveBySourceGroup, interleaveForPage, groupOf };

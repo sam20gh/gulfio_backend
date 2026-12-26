@@ -3,7 +3,7 @@
  * Run: node tests/sourceInterleave.test.js
  */
 
-const { interleaveBySourceGroup } = require('../utils/sourceInterleave');
+const { interleaveBySourceGroup, interleaveForPage } = require('../utils/sourceInterleave');
 
 let passed = 0;
 let failed = 0;
@@ -196,6 +196,140 @@ console.log('randomized pools (400 pools, 1–12 sources, gap 1–3, cap 2–8)'
   assert(longer > 0, `…and ${longer} of 400 pools now place more articles`);
   assert(maximal, 'it stops only when no remaining article can be appended');
   assert(fillOk, 'fill returns every article once, with the spaced part first');
+}
+
+console.log('muted sources (isDemoted)');
+{
+  const muted = (group, n) => make(group, n).map((a) => ({ ...a, muted: true }));
+  const isDemoted = (a) => !!a.muted;
+  const tag = (list) => list.map((a) => (a.muted ? a.sourceGroupName.toLowerCase() : a.sourceGroupName)).join('');
+
+  // The real case: one followed source on top, one small source, three muted sources at the bottom.
+  const thin = [...make('V', 30), ...make('G', 1), ...muted('M', 30), ...muted('K', 5), ...muted('E', 3)];
+  const pageOne = { minGap: 3, perGroupCap: 3, fill: true };
+  assert(tag(interleaveBySourceGroup(thin, pageOne).slice(0, 8)) === 'VGmkeVmk', 'without the option, spacing lifts muted sources into slots 3-5');
+  const fixed = interleaveBySourceGroup(thin, { ...pageOne, isDemoted });
+  assert(tag(fixed.slice(0, 20)) === 'VG' + 'V'.repeat(18), 'with it and fill, the page is padded by rank instead: no muted story in the first 20');
+  assert(fixed.length === thin.length && new Set(fixed).size === thin.length, '…and every article is still returned once');
+
+  // Without fill the page needs the muted sources to keep the gap: it must not get shorter.
+  const later = { minGap: 2, perGroupCap: 8 };
+  const before = interleaveBySourceGroup(thin, later);
+  const after = interleaveBySourceGroup(thin, { ...later, isDemoted });
+  assert(Math.min(after.length, 20) >= Math.min(before.length, 20), `without fill the page of 20 is not shorter here (${before.length} → ${after.length} placed)`);
+  assert(tag(after.slice(0, 7)) === 'VGmVkmV', 'muted stories are let through one at a time, only when nothing else fits');
+  assert(smallestGap(after) >= 2 && largestGroup(after) <= 8, '…and gap and cap still hold');
+
+  // A varied pool: muted sources wait until the ordinary ones are done.
+  const rich = [...make('V', 30), ...make('G', 8), ...make('F', 8), ...muted('M', 30), ...muted('K', 5)];
+  const richOut = interleaveBySourceGroup(rich, { ...later, isDemoted });
+  assert(tag(richOut.slice(0, 24)) === 'VGF'.repeat(8), 'in a varied pool the first 24 slots are all ordinary sources');
+  assert(richOut.slice(24).some((a) => a.muted), '…and muted sources follow once the others reach their cap');
+
+  // A strong story from a muted source keeps its place.
+  const strong = [...muted('M', 1), ...make('V', 10), ...make('G', 10), ...make('F', 10), ...muted('M', 10)];
+  assert(tag(interleaveBySourceGroup(strong, { ...later, isDemoted }).slice(0, 4)) === 'mVGF', 'a muted story ranked first is still placed first');
+
+  assert(seq(interleaveBySourceGroup(thin, { ...pageOne, isDemoted: () => false })) === seq(interleaveBySourceGroup(thin, pageOne)), 'an isDemoted that matches nothing changes nothing');
+  assert(interleaveBySourceGroup([], { isDemoted }).length === 0, 'empty input with the option is returned as is');
+
+  // Randomized pools: invariants.
+  let seed = 4242;
+  const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  let sameWhenNone = true, gapOk = true, capOk = true, noDupes = true, orderOk = true, fillOrderOk = true, pageNotShorter = true, pageValid = true, maximal = true, fillAll = true;
+  let changed = 0, shorterTotal = 0, fellBack = 0;
+  for (let t = 0; t < 400; t++) {
+    const groups = 2 + Math.floor(rand() * 7);
+    const mutedGroups = new Set();
+    for (let g = 0; g < groups; g++) if (rand() < 0.35) mutedGroups.add(String.fromCharCode(65 + g));
+    const blocky = rand() < 0.5;
+    let pool = [];
+    for (let g = 0; g < groups; g++) {
+      const name = String.fromCharCode(65 + g);
+      const n = 1 + Math.floor(rand() * 40);
+      pool.push(...make(name, n).map((a) => ({ ...a, muted: mutedGroups.has(name), key: rand() - (mutedGroups.has(name) ? 0.6 : 0) })));
+    }
+    if (!blocky) pool.sort((x, y) => y.key - x.key);
+    const opts = { minGap: 1 + Math.floor(rand() * 3), perGroupCap: 2 + Math.floor(rand() * 8) };
+    const rank = new Map(pool.map((a, i) => [a, i]));
+
+    const plain = interleaveBySourceGroup(pool, opts);
+    const out = interleaveBySourceGroup(pool, { ...opts, isDemoted });
+    if (mutedGroups.size === 0 && !plain.every((a, i) => out[i] === a)) sameWhenNone = false;
+    if (seq(out) !== seq(plain)) changed++;
+    if (out.length > 1 && smallestGap(out) < opts.minGap) gapOk = false;
+    if (largestGroup(out) > opts.perGroupCap) capOk = false;
+    if (new Set(out).size !== out.length) noDupes = false;
+    if (out.length < plain.length) shorterTotal++;
+    // interleaveForPage: a page of 20 is never shorter than plain spacing gives.
+    const paged = interleaveForPage(pool, 20, { ...opts, isDemoted });
+    if (Math.min(paged.length, 20) < Math.min(plain.length, 20)) pageNotShorter = false;
+    if (paged !== out && seq(paged) !== seq(out)) {
+      fellBack++;
+      if (!paged.every((a, i) => plain[i] === a) || out.length >= 20) pageValid = false;
+    }
+
+    // Stops only when nothing more can be appended.
+    const count = new Map(); const lastAt = new Map();
+    out.forEach((a, i) => { count.set(a.sourceGroupName, (count.get(a.sourceGroupName) || 0) + 1); lastAt.set(a.sourceGroupName, i); });
+    const placed = new Set(out);
+    for (const a of pool) {
+      if (placed.has(a)) continue;
+      const g = a.sourceGroupName;
+      if ((count.get(g) || 0) >= opts.perGroupCap) continue;
+      if (lastAt.has(g) && out.length - 1 - lastAt.get(g) < opts.minGap) continue;
+      maximal = false;
+    }
+
+    // With fill: a muted article never comes out ahead of a better-ranked ordinary one.
+    const filled = interleaveBySourceGroup(pool, { ...opts, fill: true, isDemoted });
+    if (filled.length !== pool.length || new Set(filled).size !== pool.length) fillAll = false;
+    let bestOrdinaryStillToCome = Infinity;
+    for (let i = filled.length - 1; i >= 0; i--) {
+      const a = filled[i];
+      if (a.muted) { if (bestOrdinaryStillToCome < rank.get(a)) fillOrderOk = false; }
+      else bestOrdinaryStillToCome = Math.min(bestOrdinaryStillToCome, rank.get(a));
+    }
+    // Without fill: the same holds among the articles that were placed, unless the muted one
+    // was needed to keep the gap (then the ordinary one behind it is from a blocked group).
+    for (let i = 0; i < out.length; i++) {
+      if (!out[i].muted) continue;
+      for (let j = i + 1; j < out.length; j++) {
+        if (out[j].muted || rank.get(out[j]) > rank.get(out[i])) continue;
+        const g = out[j].sourceGroupName;
+        const prev = out.slice(0, i).map((a) => a.sourceGroupName).lastIndexOf(g);
+        if (prev === -1 || i - 1 - prev >= opts.minGap) { orderOk = false; }
+      }
+    }
+  }
+  assert(sameWhenNone, 'pools with no muted source come out exactly as before');
+  assert(changed > 0, `${changed} of 400 pools are ordered differently because of muted sources`);
+  assert(gapOk, 'the gap is never broken');
+  assert(capOk, 'the cap is never exceeded');
+  assert(noDupes, 'no article appears twice');
+  assert(shorterTotal > 0, `holding muted sources back places fewer articles in ${shorterTotal} of 400 pools…`);
+  assert(pageNotShorter, '…but interleaveForPage never returns a shorter page of 20 than plain spacing');
+  assert(fellBack > 0 && pageValid, `it falls back to plain spacing only when the page would be short (${fellBack} pools)`);
+  assert(maximal, 'it still stops only when no remaining article can be appended');
+  assert(fillAll, 'fill still returns every article once');
+  assert(fillOrderOk, 'with fill, no muted article comes out ahead of a better-ranked ordinary one');
+  assert(orderOk, 'without fill, a muted article goes ahead of a better-ranked ordinary one only when that one was blocked by its gap');
+}
+
+console.log('interleaveForPage');
+{
+  const isDemoted = (a) => !!a.muted;
+  const tag = (list) => list.map((a) => (a.muted ? a.sourceGroupName.toLowerCase() : a.sourceGroupName)).join('');
+  const m = make('M', 30).map((a) => ({ ...a, muted: true }));
+  const small = [...make('A', 3), ...make('B', 3), ...make('C', 3), ...m];
+  const opts = { minGap: 2, perGroupCap: 8 };
+  assert(tag(interleaveBySourceGroup(small, { ...opts, isDemoted })) === 'ABCABCABCm', 'held back, the muted source is placed once after three small sources (10 placed)');
+  assert(tag(interleaveForPage(small, 20, { ...opts, isDemoted })) === 'ABCmABCmABCm', 'for a page of 20 the plain spacing is used instead (12 placed)');
+  const full = [...make('A', 8), ...make('B', 8), ...make('C', 8), ...m];
+  assert(tag(interleaveForPage(full, 20, { ...opts, isDemoted }).slice(0, 20)) === 'ABC'.repeat(6) + 'AB', 'when the ordinary sources fill the page, muted sources stay out of it');
+  assert(seq(interleaveForPage(full, 20, opts)) === seq(interleaveBySourceGroup(full, opts)), 'without isDemoted it is plain spacing');
+  assert(interleaveForPage([], 20, { ...opts, isDemoted }).length === 0, 'empty input is returned as is');
+  assert(interleaveForPage(null, 20, { ...opts, isDemoted }) === null, 'missing input is returned as is');
 }
 
 console.log('speed');

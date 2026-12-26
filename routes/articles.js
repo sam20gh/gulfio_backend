@@ -16,7 +16,8 @@ const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
 const { createStepTimer, NO_TIMER, formatSteps } = require('../utils/stepTimer');
-const { interleaveBySourceGroup } = require('../utils/sourceInterleave');
+const { interleaveBySourceGroup, interleaveForPage } = require('../utils/sourceInterleave');
+const { topUpForVariety, varietyWindows } = require('../utils/poolVariety');
 const { getDeepSeekEmbedding } = require('../utils/deepseek');
 const { fromVector, toVector } = require('../utils/vector');
 const { searchArticles, findInContent } = require('../utils/atlasSearch');
@@ -1195,6 +1196,16 @@ function maybeInjectExploration(page, fullPool, ctx) {
 
 // interleaveBySourceGroup lives in utils/sourceInterleave.js (pure, unit-tested).
 
+// Spacing rules of the two personalized feeds. The variety top-up measures the
+// pool against the same numbers the page is then built with.
+const LIGHT_MIN_GAP = 3; // page 1; its per-group cap scales with the limit
+const FAST_SPACING = { minGap: 2, perGroupCap: 8 }; // pages 2+
+
+/** True for an article from a source the reader muted ("show less from this source"). */
+function isMutedSource(article, ctx) {
+  return !!(article?.sourceId && ctx?.mutedSourceIds?.has(article.sourceId.toString()));
+}
+
 /**
  * Greedy Maximal Marginal Relevance over the top of the scored pool.
  *
@@ -1291,7 +1302,7 @@ function sanitizeForResponse(articles, extra = {}) {
  * @returns {Promise<{articles: object[], usedWindowMs: number, candidateCount: number, dbTime: number, includeEmbedding: boolean, retrieval: 'hybrid'|'recency'}>}
  */
 async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) {
-  const buildMatch = (sinceMs, { skipCategoryExclusion = false } = {}) => {
+  const buildMatch = (sinceMs, { skipCategoryExclusion = false, excludeSourceIds = null } = {}) => {
     const match = {
       language,
       publishedAt: { $gte: new Date(Date.now() - sinceMs) },
@@ -1316,6 +1327,9 @@ async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) 
         match.category = { $nin: [...ctx.dislikedCategories] };
       }
     }
+    if (excludeSourceIds?.length > 0) {
+      match.sourceId = { $nin: excludeSourceIds.map((id) => new mongoose.Types.ObjectId(id)) };
+    }
     return match;
   };
 
@@ -1326,7 +1340,7 @@ async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) 
     Article.aggregate([
       { $match: buildMatch(sinceMs, opts) },
       { $sort: { publishedAt: -1 } },
-      { $limit: candidateLimit },
+      { $limit: opts?.max || candidateLimit },
       {
         $lookup: {
           from: 'sources',
@@ -1563,6 +1577,32 @@ async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) 
       }
     }
   }
+
+  // Variety top-up: "the newest N unseen" can be nearly all one source once
+  // the low-volume sources are used up and others are muted. When the pool
+  // cannot fill the page from unmuted sources, fetch the other sources'
+  // stories from the next wider windows (see utils/poolVariety.js).
+  const perGroupCap = Math.max(2, Math.ceil(limit * 0.15));
+  const variety = await topUpForVariety({
+    candidates,
+    limit,
+    minGap: LIGHT_MIN_GAP,
+    perGroupCap,
+    mutedSourceIds: ctx?.mutedSourceIds,
+    windows: varietyWindows(windows, usedWindowMs),
+    fetchMore: (sinceMs, excludeSourceIds, max) =>
+      runCandidateQuery(sinceMs, { excludeSourceIds, max }),
+    warn: (err) => console.warn('⚠️ pers-light variety top-up failed:', err.message),
+  });
+  if (variety.added > 0) {
+    candidates = variety.candidates;
+    console.log(
+      `🧭 pers-light variety top-up: ${variety.before.groups} unmuted source groups could fill ` +
+      `${variety.before.capacity}/${limit} slots, now ${variety.after.groups} groups and ` +
+      `${variety.after.capacity} (+${variety.added} candidates, back to ` +
+      `${Math.round(variety.windowMs / (60 * 60 * 1000))}h, ${variety.queries} queries)`
+    );
+  }
   const dbTime = Date.now() - queryStart;
 
   let scored;
@@ -1601,8 +1641,14 @@ async function computePersonalizedLight({ ctx, language, limit, forceRefresh }) 
   // default 20). fill:true keeps sparse pools (low-volume languages) from
   // returning a short page: rejects go to the tail, past the slice cut
   // whenever the pool is rich.
-  const perGroupCap = Math.max(2, Math.ceil(limit * 0.15));
-  let interleaved = interleaveBySourceGroup(scored, { minGap: 3, perGroupCap, fill: true });
+  // Muted sources are demoted: spacing must not lift them above better-
+  // ranked stories it is merely holding back (see utils/sourceInterleave.js).
+  let interleaved = interleaveBySourceGroup(scored, {
+    minGap: LIGHT_MIN_GAP,
+    perGroupCap,
+    fill: true,
+    isDemoted: (a) => isMutedSource(a, ctx),
+  });
 
   // P1-5: optional Cohere rerank on the top-N pool. Reorders the top
   // candidates based on semantic similarity to the user's pseudo-query
@@ -2774,7 +2820,7 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     // recently-served set (P0-2 follow-up). Viewed articles are still
     // only demoted in scoring, not excluded, so the feed doesn't
     // collapse for users with long view histories.
-    const buildMatch = (sinceMs, { skipCategoryExclusion = false } = {}) => {
+    const buildMatch = (sinceMs, { skipCategoryExclusion = false, excludeSourceIds = null } = {}) => {
       const match = {
         language,
         publishedAt: { $gte: new Date(Date.now() - sinceMs) },
@@ -2796,6 +2842,9 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
           match.category = { $nin: [...ctx.dislikedCategories] };
         }
       }
+      if (excludeSourceIds?.length > 0) {
+        match.sourceId = { $nin: excludeSourceIds.map((id) => new mongoose.Types.ObjectId(id)) };
+      }
       return match;
     };
 
@@ -2808,7 +2857,7 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
       Article.aggregate([
         { $match: buildMatch(sinceMs, opts) },
         { $sort: { publishedAt: -1 } },
-        { $limit: candidateLimit },
+        { $limit: opts?.max || candidateLimit },
         {
           $lookup: {
             from: 'sources',
@@ -2897,6 +2946,29 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
         }
       }
     }
+
+    // Variety top-up — same rationale as personalized-light: without it a
+    // pool of one unmuted source cannot keep the gap, so the page comes
+    // back short or leans on muted sources (see utils/poolVariety.js).
+    const variety = await topUpForVariety({
+      candidates,
+      limit,
+      ...FAST_SPACING,
+      mutedSourceIds: ctx?.mutedSourceIds,
+      windows: varietyWindows(windows, usedWindowMs),
+      fetchMore: (sinceMs, excludeSourceIds, max) =>
+        runCandidateQuery(sinceMs, { excludeSourceIds, max }),
+      warn: (err) => console.warn('⚠️ pers-fast variety top-up failed:', err.message),
+    });
+    if (variety.added > 0) {
+      candidates = variety.candidates;
+      console.log(
+        `🧭 pers-fast variety top-up: page ${page}, ${variety.before.groups} unmuted source groups ` +
+        `could fill ${variety.before.capacity}/${limit} slots, now ${variety.after.groups} groups and ` +
+        `${variety.after.capacity} (+${variety.added} candidates, back to ` +
+        `${Math.round(variety.windowMs / (60 * 60 * 1000))}h, ${variety.queries} queries)`
+      );
+    }
     const dbTime = Date.now() - queryStart;
 
     let scored;
@@ -2934,7 +3006,12 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     // This is what makes deep pagination work for active scrollers:
     // every page is "give me 20 more I haven't seen", not "give me
     // items 60-80 of a fixed list that may have only 25 entries".
-    const interleaved = interleaveBySourceGroup(scored, { minGap: 2, perGroupCap: 8 });
+    // Muted sources are held back (see utils/sourceInterleave.js) unless
+    // that would make the page shorter than plain spacing does.
+    const interleaved = interleaveForPage(scored, limit, {
+      ...FAST_SPACING,
+      isDemoted: (a) => isMutedSource(a, ctx),
+    });
     const pageSlice = interleaved.slice(0, limit);
 
     const finalArticles = sanitizeForResponse(pageSlice, {
