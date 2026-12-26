@@ -15,6 +15,7 @@ const { requireStudio, requireAdmin, assertSource } = require('../middleware/stu
 const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
+const { createStepTimer, NO_TIMER, formatSteps } = require('../utils/stepTimer');
 const { getDeepSeekEmbedding } = require('../utils/deepseek');
 const { fromVector, toVector } = require('../utils/vector');
 const { searchArticles, findInContent } = require('../utils/atlasSearch');
@@ -615,14 +616,14 @@ function deserializeCtx(plain) {
  *
  * Cached in Redis for 5 min (P2-1). Pass `forceFresh: true` to bypass.
  */
-async function loadUserPersonalizationContext(userId, { forceFresh = false } = {}) {
+async function loadUserPersonalizationContext(userId, { forceFresh = false, timer = NO_TIMER } = {}) {
   if (!userId) return null;
 
   const cacheKey = ctxCacheKey(userId);
 
   if (!forceFresh) {
     try {
-      const cached = await redis.get(cacheKey);
+      const cached = await timer.time('ctx-redis', () => redis.get(cacheKey));
       if (cached) {
         return deserializeCtx(await unpackJson(cached));
       }
@@ -632,7 +633,8 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false } = {
     }
   }
 
-  const ctx = await computeUserPersonalizationContext(userId);
+  // Cache miss (or bypass): rebuild from the user document in Mongo.
+  const ctx = await timer.time('ctx-mongo', () => computeUserPersonalizationContext(userId));
   if (ctx) {
     // Not awaited: the caller already has ctx in hand. Awaiting these cost
     // three sequential Redis round trips (one carrying the whole serialized
@@ -656,11 +658,11 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false } = {
  * trip to Redis instead of three in a row. Returns ctx (with categoryStats /
  * servedIds / language attached) or null when the user has no Mongo profile.
  */
-async function loadPersonalizationInputs(userId, language) {
+async function loadPersonalizationInputs(userId, language, timer = NO_TIMER) {
   const [ctx, categoryStats, servedIds] = await Promise.all([
-    loadUserPersonalizationContext(userId),
-    getCategoryEngagementStats(language),
-    getServedIds(userId),
+    loadUserPersonalizationContext(userId, { timer }),
+    timer.time('stats', () => getCategoryEngagementStats(language)),
+    timer.time('served', () => getServedIds(userId)),
   ]);
   if (ctx) {
     ctx.language = language;
@@ -2247,11 +2249,15 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
     const cacheKey = lightCacheKey(userId, language, limit);
     const lockKey = lightLockKey(userId, language, limit);
 
+    // Log-only: where this request's time went (see utils/stepTimer.js).
+    const timer = createStepTimer();
+    timer.setPre(req.receivedAt, startTime);
+
     // The cache key doesn't depend on ctx, so the cached page rides along
     // with the ctx / stats / served-set reads: one round trip for all of it.
     const [ctx, cachedRaw] = await Promise.all([
-      loadPersonalizationInputs(userId, language),
-      forceRefresh ? null : redis.get(cacheKey),
+      loadPersonalizationInputs(userId, language, timer),
+      forceRefresh ? null : timer.time('page', () => redis.get(cacheKey)),
     ]);
 
     // Rotates on user activity (stateHash) and every 10 min. A cached page
@@ -2262,13 +2268,13 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
 
     if (cachedRaw) {
       try {
-        const cached = await unpackFeedPage(cachedRaw);
+        const cached = await timer.time('unpack', () => unpackFeedPage(cachedRaw));
         // An empty page (e.g. every cached article since deleted) is not
         // worth serving from cache — fall through and compute.
         if (cached && cached.articles.length > 0) {
           const isFresh = cached.tag === cacheTag;
           if (isFresh) {
-            console.log(`⚡ pers-v2 light fresh cache hit in ${Date.now() - startTime}ms`);
+            console.log(`⚡ pers-v2 light fresh cache hit in ${Date.now() - startTime}ms${formatSteps(timer)}`);
           } else {
             // SWR: serve last-known-result instantly, regenerate in background.
             spawnBackgroundRegen({
@@ -2280,7 +2286,7 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
             });
             console.log(
               `📦 pers-v2 light SWR stale-hit in ${Date.now() - startTime}ms ` +
-              `(regen scheduled)`
+              `(regen scheduled)${formatSteps(timer)}`
             );
           }
           res.setHeader('X-Cache', isFresh ? 'fresh' : 'stale');
@@ -2314,7 +2320,7 @@ articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res)
       `(db ${dbTime}ms, candidates ${candidateCount}, window ${usedWindowHours}h, ` +
       `lang=${language}, signal=${!!ctx?.hasSignal}, embed=${includeEmbedding}, ` +
       `explore=${explorationInjected ? 'yes' : 'no'}, ` +
-      `rerank=${rerankApplied ? 'yes' : 'no'}, retrieval=${retrieval})`
+      `rerank=${rerankApplied ? 'yes' : 'no'}, retrieval=${retrieval})${formatSteps(timer)}`
     );
 
     res.setHeader('X-Cache', 'miss');
@@ -2740,7 +2746,11 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const ctx = await loadPersonalizationInputs(userId, language);
+    // Log-only: where this request's time went (see utils/stepTimer.js).
+    const timer = createStepTimer();
+    timer.setPre(req.receivedAt, startTime);
+
+    const ctx = await loadPersonalizationInputs(userId, language, timer);
 
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
@@ -2748,9 +2758,10 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
 
     if (!forceRefresh) {
       try {
-        const cached = await unpackFeedPage(await redis.get(cacheKey));
+        const cachedRaw = await timer.time('page', () => redis.get(cacheKey));
+        const cached = cachedRaw ? await timer.time('unpack', () => unpackFeedPage(cachedRaw)) : null;
         if (cached) {
-          console.log(`⚡ pers-v2 fast cache hit in ${Date.now() - startTime}ms (page ${page})`);
+          console.log(`⚡ pers-v2 fast cache hit in ${Date.now() - startTime}ms (page ${page})${formatSteps(timer)}`);
           recordServedIds(userId, cached.articles).catch(() => {});
           return res.json(cached.articles);
         }
@@ -2948,7 +2959,7 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     const totalTime = Date.now() - startTime;
     const usedWindowHours = Math.round(usedWindowMs / (60 * 60 * 1000));
     console.log(
-      `🚀 pers-v2 fast: page ${page}, ${finalArticles.length} articles in ${totalTime}ms (db ${dbTime}ms, candidates ${candidates.length}, window ${usedWindowHours}h, lang=${language}, signal=${!!ctx?.hasSignal}, embed=${includeEmbedding})`
+      `🚀 pers-v2 fast: page ${page}, ${finalArticles.length} articles in ${totalTime}ms (db ${dbTime}ms, candidates ${candidates.length}, window ${usedWindowHours}h, lang=${language}, signal=${!!ctx?.hasSignal}, embed=${includeEmbedding})${formatSteps(timer)}`
     );
 
     res.setHeader('X-Performance-Time', totalTime);
@@ -3910,7 +3921,11 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
     const userLanguagePref = req.mongoUser.language || 'English';
     const language = (req.query.language || userLanguagePref).toLowerCase();
 
-    const ctx = await loadPersonalizationInputs(supabaseId, language);
+    // Log-only: where this request's time went (see utils/stepTimer.js).
+    const timer = createStepTimer();
+    timer.setPre(req.receivedAt, startTime);
+
+    const ctx = await loadPersonalizationInputs(supabaseId, language, timer);
 
     // Refuse to serve a category the user has explicitly disliked — they
     // shouldn't be tapping it anyway, but if they do, return empty so the
@@ -3927,9 +3942,10 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
 
     if (!forceRefresh) {
       try {
-        const cached = await unpackFeedPage(await redis.get(cacheKey));
+        const cachedRaw = await timer.time('page', () => redis.get(cacheKey));
+        const cached = cachedRaw ? await timer.time('unpack', () => unpackFeedPage(cachedRaw)) : null;
         if (cached) {
-          console.log(`⚡ pers-cat-v2 cache hit in ${Date.now() - startTime}ms (page ${page})`);
+          console.log(`⚡ pers-cat-v2 cache hit in ${Date.now() - startTime}ms (page ${page})${formatSteps(timer)}`);
           recordServedIds(supabaseId, cached.articles).catch(() => {});
           return res.json(cached.articles);
         }
@@ -4116,7 +4132,7 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
     console.log(
       `🏷️ pers-cat-v2: cat="${category}" page ${page}, ${finalArticles.length} articles in ${totalTime}ms ` +
       `(db ${dbTime}ms, candidates ${candidates.length}, window ${usedWindowHours}h, lang=${language}, ` +
-      `signal=${!!ctx?.hasSignal}, embed=${includeEmbedding})`
+      `signal=${!!ctx?.hasSignal}, embed=${includeEmbedding})${formatSteps(timer)}`
     );
 
     res.setHeader('X-Performance-Time', totalTime);

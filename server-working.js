@@ -9,6 +9,13 @@ const { responseCompression } = require('./middleware/responseCompression');
 
 const app = express();
 
+// Stamp arrival time so handlers can log how long auth + user lookup took
+// before they started (utils/stepTimer.js). Must stay the first middleware.
+app.use((req, res, next) => {
+    req.receivedAt = Date.now();
+    next();
+});
+
 // Middleware
 app.use(cors({
     origin: '*',
