@@ -48,16 +48,21 @@ function packFeedPage(articles, tag = null) {
  * @param {string|null} raw - value read from Redis
  * @param {(articles: object[]) => Promise<object[]>} attachContent - puts
  *   `content` back on content-free articles (and may drop deleted ones)
+ * @param {{requireTag?: string}} [options] - with `requireTag`, an entry
+ *   carrying any other tag (or none) is a miss, decided before the content
+ *   lookup so a page that will not be served costs no Mongo query
  * @returns {Promise<{tag: string|null, articles: object[]}|null>} null when
  *   there is nothing usable. Throws if the value is corrupt or attachContent
  *   fails — callers treat that as a cache miss.
  */
-async function unpackFeedPage(raw, attachContent) {
+async function unpackFeedPage(raw, attachContent, { requireTag } = {}) {
   const value = await unpackJson(raw);
   if (!value) return null;
+  const mustMatch = requireTag !== undefined;
   // Legacy entry: a bare array that still carries its content.
-  if (Array.isArray(value)) return { tag: null, articles: value };
+  if (Array.isArray(value)) return mustMatch ? null : { tag: null, articles: value };
   if (!Array.isArray(value.articles)) return null;
+  if (mustMatch && value.tag !== requireTag) return null;
   const articles = value.slim ? await attachContent(value.articles) : value.articles;
   return { tag: value.tag ?? null, articles };
 }

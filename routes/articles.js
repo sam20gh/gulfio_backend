@@ -139,8 +139,8 @@ async function trackUserCacheKey(userId, cacheKey) {
 const { packJson, unpackJson, packFeedPage } = feedCachePack;
 
 /** Read a cached feed page, re-attaching article content from Mongo. */
-function unpackFeedPage(raw) {
-  return feedCachePack.unpackFeedPage(raw, attachArticleContent);
+function unpackFeedPage(raw, options) {
+  return feedCachePack.unpackFeedPage(raw, attachArticleContent, options);
 }
 
 /** Re-attach `content` to cached articles; drops any that no longer exist. */
@@ -434,13 +434,17 @@ const FULL_READ_SECONDS = 60;
  */
 const CAT_STATS_MEMO_TTL_MS = 15 * 60 * 1000;
 const catStatsMemo = new Map(); // lang -> { stats: Map, at: number, refreshing: boolean }
+const catStatsLoading = new Map(); // lang -> in-flight first load (shared by concurrent callers)
 
 /**
  * In-process front for fetchCategoryEngagementStats. These stats are global
  * per language and change slowly, so each instance keeps its own copy:
  *   - fresh copy   -> returned with no I/O at all
  *   - expired copy -> returned immediately, refreshed in the background
- *   - no copy      -> loaded once (Redis, else the Mongo aggregation)
+ *   - no copy      -> loaded once (Redis, else the Mongo aggregation);
+ *                     concurrent callers share that one load
+ * The usual languages are loaded at startup (warmCategoryStats), so the
+ * "no copy" wait — about a second — no longer lands on a user's request.
  * Before this, every personalized request paid a Redis round trip for them,
  * and the first request of each 15-min slot also waited on the 7-day
  * aggregation (>1s for English).
@@ -469,10 +473,34 @@ async function getCategoryEngagementStats(language) {
     return memo.stats;
   }
 
-  const stats = await fetchCategoryEngagementStats(lang);
-  if (!stats) return new Map(); // scorer falls back to tanh(rawEng/80)
-  catStatsMemo.set(lang, { stats, at: Date.now(), refreshing: false });
-  return stats;
+  const stats = await loadCategoryStatsOnce(lang);
+  return stats || new Map(); // scorer falls back to tanh(rawEng/80)
+}
+
+/** First load for a language. Memoizes on success; a failure is not kept, so the next caller retries. */
+function loadCategoryStatsOnce(lang) {
+  const inFlight = catStatsLoading.get(lang);
+  if (inFlight) return inFlight;
+
+  const loading = fetchCategoryEngagementStats(lang)
+    .then((stats) => {
+      if (stats) catStatsMemo.set(lang, { stats, at: Date.now(), refreshing: false });
+      return stats;
+    })
+    .finally(() => catStatsLoading.delete(lang));
+  catStatsLoading.set(lang, loading);
+  return loading;
+}
+
+/** Load the stats for the usual languages before any request asks for them. */
+async function warmCategoryStats() {
+  await Promise.all(
+    FEED_WARM_LANGUAGES.filter((lang) => !catStatsMemo.has(lang)).map((lang) =>
+      loadCategoryStatsOnce(lang).catch((err) => {
+        console.warn(`⚠️ warmCategoryStats(${lang}) failed:`, err.message);
+      })
+    )
+  );
 }
 
 /** Redis-then-Mongo loader. Returns null (not an empty Map) on failure so the caller never memoizes an error. */
@@ -1727,6 +1755,33 @@ function lightCacheKey(userId, language, limit) {
   return `articles_pers_v3_${userId}_${language}_${limit}`;
 }
 
+/**
+ * Page 2+ and category pages: one tagged entry per page, like page 1 but
+ * without the stale tier — an entry whose tag differs is a plain miss. The
+ * tag (stateHash + 10-min slot) used to be part of the key, which meant the
+ * key could only be built after the user ctx had come back from Redis: a
+ * second round trip, in sequence. Now the page rides along with the ctx reads.
+ */
+const PAGE_CACHE_TTL = 600; // 10 min
+
+function fastPageCacheKey(userId, language, page, limit) {
+  return `articles_pers_v3_page_${userId}_${language}_${page}_${limit}`;
+}
+
+function categoryPageCacheKey(userId, category, language, page, limit) {
+  return `articles_pers_cat_v3_${userId}_${category}_${language}_${page}_${limit}`;
+}
+
+/** Read a cached page for the parallel fetch; a Redis error is a miss, not a failed request. */
+function readPageCache(cacheKey, timer) {
+  return timer
+    .time('page', () => redis.get(cacheKey))
+    .catch((err) => {
+      console.error('⚠️ Redis get error:', err.message);
+      return null;
+    });
+}
+
 function lightLockKey(userId, language, limit) {
   return `articles_pers_v2_lock_${userId}_${language}_${limit}`;
 }
@@ -1825,7 +1880,7 @@ const RECENT_LIMIT = 30;
 const RECENT_CANDIDATES = 90;
 const RECENT_INTERLEAVE_OPTS = { minGap: 3, perGroupCap: 3, fill: true };
 // Every language the app offers. Others still work, loaded on first request.
-const RECENT_WARM_LANGUAGES = ['english', 'arabic', 'farsi', 'urdu'];
+const FEED_WARM_LANGUAGES = ['english', 'arabic', 'farsi', 'urdu'];
 
 async function loadRecentArticles(language) {
   const recent = await Article.aggregate([
@@ -1893,7 +1948,7 @@ const recentMemo = createSwrMemo({
 
 async function warmRecentArticlesCache() {
   await Promise.all(
-    RECENT_WARM_LANGUAGES.map((lang) =>
+    FEED_WARM_LANGUAGES.map((lang) =>
       recentMemo.refresh(lang).catch((err) => {
         console.error(`⚠️ warmRecentArticlesCache(${lang}) failed:`, err.message);
       })
@@ -1906,6 +1961,9 @@ setTimeout(warmArticleCountCache, 30000);
 // Routes are only loaded once Mongo is connected (server-working.js), so the
 // recent lists can load right away, while the instance still has startup CPU.
 setImmediate(warmRecentArticlesCache);
+// Same for the category stats: without this the first feed request on a new
+// instance waited about a second for them.
+setImmediate(warmCategoryStats);
 
 // Refresh cache every 15 minutes
 setInterval(warmArticleCountCache, COUNT_CACHE_TTL * 1000);
@@ -2750,23 +2808,33 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
     const timer = createStepTimer();
     timer.setPre(req.receivedAt, startTime);
 
-    const ctx = await loadPersonalizationInputs(userId, language, timer);
+    // The key doesn't depend on ctx, so the cached page is read together
+    // with the ctx / stats / served-set reads: one round trip, not two.
+    const cacheKey = fastPageCacheKey(userId, language, page, limit);
+    const [ctx, cachedRaw] = await Promise.all([
+      loadPersonalizationInputs(userId, language, timer),
+      forceRefresh ? null : readPageCache(cacheKey, timer),
+    ]);
 
+    // Rotates on user activity (stateHash) and every 10 min; only a cached
+    // page carrying this exact tag is served.
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
-    const cacheKey = `articles_pers_v2_page_${userId}_${language}_${page}_${limit}_${stateHash}_${tenMinSlot}`;
+    const cacheTag = `${stateHash}_${tenMinSlot}`;
 
-    if (!forceRefresh) {
+    if (cachedRaw) {
       try {
-        const cachedRaw = await timer.time('page', () => redis.get(cacheKey));
-        const cached = cachedRaw ? await timer.time('unpack', () => unpackFeedPage(cachedRaw)) : null;
+        const cached = await timer.time('unpack', () =>
+          unpackFeedPage(cachedRaw, { requireTag: cacheTag })
+        );
         if (cached) {
           console.log(`⚡ pers-v2 fast cache hit in ${Date.now() - startTime}ms (page ${page})${formatSteps(timer)}`);
           recordServedIds(userId, cached.articles).catch(() => {});
           return res.json(cached.articles);
         }
       } catch (err) {
-        console.error('⚠️ Redis get error:', err.message);
+        // Corrupt entry or Mongo hiccup while re-attaching content: compute.
+        console.error('⚠️ pers-v2 fast cache read error:', err.message);
       }
     }
 
@@ -2947,10 +3015,10 @@ articleRouter.get('/personalized-fast', auth, ensureMongoUser, async (req, res) 
 
     // Not awaited — see /personalized-light: cache writes must not sit on
     // the response path.
-    packFeedPage(finalArticles)
+    packFeedPage(finalArticles, cacheTag)
       .then((payload) =>
         Promise.all([
-          redis.set(cacheKey, payload, 'EX', 600),
+          redis.set(cacheKey, payload, 'EX', PAGE_CACHE_TTL),
           trackUserCacheKey(userId, cacheKey),
         ])
       )
@@ -3925,7 +3993,13 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
     const timer = createStepTimer();
     timer.setPre(req.receivedAt, startTime);
 
-    const ctx = await loadPersonalizationInputs(supabaseId, language, timer);
+    // The key doesn't depend on ctx, so the cached page is read together
+    // with the ctx / stats / served-set reads: one round trip, not two.
+    const cacheKey = categoryPageCacheKey(supabaseId, category, language, page, limit);
+    const [ctx, cachedRaw] = await Promise.all([
+      loadPersonalizationInputs(supabaseId, language, timer),
+      forceRefresh ? null : readPageCache(cacheKey, timer),
+    ]);
 
     // Refuse to serve a category the user has explicitly disliked — they
     // shouldn't be tapping it anyway, but if they do, return empty so the
@@ -3935,22 +4009,25 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
       return res.json([]);
     }
 
+    // Rotates on user activity (stateHash) and every 10 min; only a cached
+    // page carrying this exact tag is served.
     const stateHash = userStateHash(ctx);
     const tenMinSlot = Math.floor(Date.now() / (10 * 60 * 1000));
-    const cacheKey =
-      `articles_pers_cat_v2_${supabaseId}_${category}_${language}_${page}_${limit}_${stateHash}_${tenMinSlot}`;
+    const cacheTag = `${stateHash}_${tenMinSlot}`;
 
-    if (!forceRefresh) {
+    if (cachedRaw) {
       try {
-        const cachedRaw = await timer.time('page', () => redis.get(cacheKey));
-        const cached = cachedRaw ? await timer.time('unpack', () => unpackFeedPage(cachedRaw)) : null;
+        const cached = await timer.time('unpack', () =>
+          unpackFeedPage(cachedRaw, { requireTag: cacheTag })
+        );
         if (cached) {
           console.log(`⚡ pers-cat-v2 cache hit in ${Date.now() - startTime}ms (page ${page})${formatSteps(timer)}`);
           recordServedIds(supabaseId, cached.articles).catch(() => {});
           return res.json(cached.articles);
         }
       } catch (err) {
-        console.error('⚠️ Redis get error:', err.message);
+        // Corrupt entry or Mongo hiccup while re-attaching content: compute.
+        console.error('⚠️ pers-cat-v2 cache read error:', err.message);
       }
     }
 
@@ -4115,10 +4192,10 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
 
     // Not awaited — see /personalized-light: cache writes must not sit on
     // the response path.
-    packFeedPage(finalArticles)
+    packFeedPage(finalArticles, cacheTag)
       .then((payload) =>
         Promise.all([
-          redis.set(cacheKey, payload, 'EX', 600), // 10 min
+          redis.set(cacheKey, payload, 'EX', PAGE_CACHE_TTL),
           // Cache key uses supabase_id, so track under that; also track under
           // Mongo _id for any callers that still clear by Mongo id.
           trackUserCacheKey(supabaseId, cacheKey),

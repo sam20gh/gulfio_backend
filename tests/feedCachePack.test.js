@@ -102,6 +102,23 @@ const neverCalled = async () => {
     assert(await rejects(async () => unpackFeedPage(await packFeedPage(page), failing)), 'a failed content lookup throws (caller treats as miss)');
   }
 
+  console.log('requireTag');
+  {
+    const packed = await packFeedPage(page, '123_456');
+    const hit = await unpackFeedPage(packed, attach, { requireTag: '123_456' });
+    assert(hit && hit.tag === '123_456' && hit.articles.length === 3, 'a matching tag is a hit');
+    assert(hit.articles.every((a, i) => a.content === page[i].content), 'a matching tag still gets its content back');
+    assert((await unpackFeedPage(packed, neverCalled, { requireTag: '123_457' })) === null, 'another tag is a miss, without a content lookup');
+    assert((await unpackFeedPage(await packFeedPage(page), neverCalled, { requireTag: '123_456' })) === null, 'an untagged entry is a miss');
+    assert((await unpackFeedPage(JSON.stringify(page), neverCalled, { requireTag: '123_456' })) === null, 'a legacy bare array is a miss');
+    assert((await unpackFeedPage(null, neverCalled, { requireTag: '123_456' })) === null, 'a missing entry is still null');
+    assert(await rejects(() => unpackFeedPage(`${PACK_PREFIX}@@@`, neverCalled, { requireTag: 'x' })), 'a corrupt entry still throws');
+    const loose = await unpackFeedPage(packed, attach, {});
+    assert(loose && loose.tag === '123_456', 'empty options behave like no options');
+    const emptyHit = await unpackFeedPage(await packFeedPage([], 't'), attach, { requireTag: 't' });
+    assert(emptyHit && emptyHit.articles.length === 0, 'an empty page with the right tag is a hit');
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 })();
