@@ -15,6 +15,11 @@ const { requireStudio, requireAdmin, assertSource } = require('../middleware/stu
 const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
+const {
+  RELATED_POOL_SIZE,
+  selectRelatedForReader,
+  relatedSearchSince,
+} = require('../utils/relatedArticles');
 const { createStepTimer, NO_TIMER, formatSteps } = require('../utils/stepTimer');
 const { interleaveBySourceGroup, interleaveForPage } = require('../utils/sourceInterleave');
 const { topUpForVariety, varietyWindows } = require('../utils/poolVariety');
@@ -1924,6 +1929,17 @@ async function warmRecentArticlesCache() {
   );
 }
 
+// The trending lists (article page) are kept the same way; see trendingMemo.
+async function warmTrendingCache() {
+  await Promise.all(
+    FEED_WARM_LANGUAGES.map((lang) =>
+      trendingMemo.refresh(lang).catch((err) => {
+        console.error(`⚠️ warmTrendingCache(${lang}) failed:`, err.message);
+      })
+    )
+  );
+}
+
 // Warm cache on startup (after 30 seconds to let DB connect)
 setTimeout(warmArticleCountCache, 30000);
 // Routes are only loaded once Mongo is connected (server-working.js), so the
@@ -1937,7 +1953,11 @@ setTimeout(warmArticleCountCache, 30000);
 let feedWarmUp = null;
 function warmFeedCaches() {
   if (!feedWarmUp) {
-    feedWarmUp = Promise.all([warmRecentArticlesCache(), warmCategoryStats()]).then(() => undefined);
+    feedWarmUp = Promise.all([
+      warmRecentArticlesCache(),
+      warmCategoryStats(),
+      warmTrendingCache(),
+    ]).then(() => undefined);
   }
   return feedWarmUp;
 }
@@ -4269,6 +4289,48 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
 
 // GET: Generic (guest) feed with recency-aware sort and source group limiting
 // Also supports JWT-based publisher filtering for authenticated users
+/**
+ * The newest stories of one source, for the article page's "more from this
+ * source" section (GET /articles?source=<sourceId>).
+ *
+ * The list route never read `source`: the app has always sent it, and got
+ * the general latest-stories list for the language back instead, built by the
+ * full route (two Redis round trips, a count, a 16-story query, a Redis
+ * write) in ~1-1.5 s. The list is the same for every reader, so each
+ * instance keeps it in memory.
+ */
+const SOURCE_LIST_MAX = 10;
+const SOURCE_LIST_FIELDS =
+  'title content contentFormat url category publishedAt image viewCount likes dislikes commentCount sourceId language';
+
+async function loadSourceArticles(sourceId) {
+  const sourceMap = await getSourceMap();
+  const source = sourceMap.get(sourceId);
+  // Not in the source cache: unknown or blocked. Same rule as the list route.
+  if (!source) return [];
+
+  const raw = await Article.find({ sourceId })
+    .select(SOURCE_LIST_FIELDS)
+    .sort({ publishedAt: -1 })
+    .limit(SOURCE_LIST_MAX)
+    .lean();
+
+  return raw.map((article) => ({
+    ...article,
+    sourceName: source.name || 'Unknown Source',
+    sourceIcon: source.icon || null,
+    sourceGroupName: source.groupName || null,
+  }));
+}
+
+const sourceArticlesMemo = createSwrMemo({
+  load: loadSourceArticles,
+  ttlMs: 5 * 60 * 1000,
+  maxStaleMs: 30 * 60 * 1000,
+  // Keyed by a value from the query string of a public endpoint.
+  maxEntries: 100,
+});
+
 articleRouter.get('/', async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
@@ -4276,6 +4338,34 @@ articleRouter.get('/', async (req, res) => {
     const language = req.query.language || 'english';
     const category = req.query.category;
     const search = req.query.search;
+
+    // One source's newest stories. `language` is not applied: a source
+    // publishes in one language, and older app versions send the wrong one
+    // on their first request.
+    const sourceParam = typeof req.query.source === 'string' ? req.query.source : '';
+    if (
+      sourceParam &&
+      mongoose.isValidObjectId(sourceParam) &&
+      !search &&
+      !category &&
+      page === 1 &&
+      limit <= SOURCE_LIST_MAX
+    ) {
+      const { value: sourceArticles, state } = await sourceArticlesMemo.get(sourceParam);
+      const articles = sourceArticles.slice(0, Math.max(1, limit));
+      res.setHeader('X-Cache', state === 'fresh' ? 'hit' : state);
+      return res.json({
+        articles,
+        pagination: {
+          page: 1,
+          limit,
+          total: sourceArticles.length,
+          pages: 1,
+          hasNext: false,
+          hasPrev: false,
+        },
+      });
+    }
 
     // Detect authentication method
     const hasJWT = req.headers.authorization && req.headers.authorization.startsWith('Bearer ');
@@ -5253,18 +5343,173 @@ articleRouter.put('/:id', requireStudio(), async (req, res) => {
 });
 
 // GET related articles based on similarity (uses MongoDB Vector Search with language filtering)
+/**
+ * The pool of stories related to one article, before any per-reader
+ * filtering. Kept in memory per instance (relatedMemo below).
+ *
+ * Returns null when the article does not exist.
+ */
+async function loadRelatedPool(id) {
+  const startedAt = Date.now();
+  const baseArticle = await Article.findById(id)
+    .select('title category language sourceId publishedAt embedding_pca')
+    .lean();
+  if (!baseArticle) return null;
+
+  // Use article's language, default to 'english' if not set
+  const articleLanguage = baseArticle.language || 'english';
+  const selfId = new mongoose.Types.ObjectId(id);
+  let relatedArticles = [];
+  let searchMs = 0;
+
+  // Method 1: MongoDB Vector Search on the PCA embedding
+  if (baseArticle.embedding_pca && baseArticle.embedding_pca.length === 128) {
+    try {
+      const searchStartedAt = Date.now();
+      relatedArticles = await Article.aggregate([
+        {
+          $vectorSearch: {
+            index: VECTOR_INDEX,
+            path: 'embedding_pca',
+            queryVector: baseArticle.embedding_pca,
+            // Exact search over a recent window, not an approximate search
+            // over every article: see RELATED_SEARCH_DAYS.
+            exact: true,
+            limit: RELATED_POOL_SIZE + 1, // the article itself is its own nearest neighbour
+            filter: {
+              $and: [
+                { language: articleLanguage },
+                {
+                  publishedAt: {
+                    $gte: relatedSearchSince(baseArticle.publishedAt, { days: RELATED_SEARCH_DAYS }),
+                  },
+                },
+              ],
+            },
+          },
+        },
+        { $match: { _id: { $ne: selfId } } },
+        { $addFields: { similarity: { $meta: 'vectorSearchScore' } } },
+        {
+          $lookup: {
+            from: 'sources',
+            localField: 'sourceId',
+            foreignField: '_id',
+            as: 'sourceInfo',
+            pipeline: [{ $project: { name: 1, icon: 1, groupName: 1 } }],
+          },
+        },
+        {
+          $addFields: {
+            sourceName: { $arrayElemAt: ['$sourceInfo.name', 0] },
+            sourceIcon: { $arrayElemAt: ['$sourceInfo.icon', 0] },
+            sourceGroupName: { $arrayElemAt: ['$sourceInfo.groupName', 0] },
+          },
+        },
+        {
+          $project: {
+            _id: 1,
+            title: 1,
+            content: 1,
+            contentFormat: 1,
+            category: 1,
+            language: 1,
+            sourceId: 1,
+            sourceName: 1,
+            sourceIcon: 1,
+            sourceGroupName: 1,
+            publishedAt: 1,
+            image: 1,
+            url: 1,
+            viewCount: 1,
+            likes: 1,
+            dislikes: 1,
+            commentCount: 1,
+            similarity: 1,
+          },
+        },
+        { $limit: RELATED_POOL_SIZE },
+      ]);
+      searchMs = Date.now() - searchStartedAt;
+    } catch (vectorError) {
+      console.warn(`⚠️ Vector search failed, falling back to category-based: ${vectorError.message}`);
+      // Fall through to fallback method
+    }
+  }
+
+  // Method 2: Fallback - category + language based similarity. Fills the pool
+  // up to the largest page a caller can ask for.
+  const fallbackFields =
+    'title content category language sourceId publishedAt image url viewCount likes dislikes commentCount';
+  const fillFrom = async (filter, similarity) => {
+    const remaining = RELATED_MAX_LIMIT - relatedArticles.length;
+    if (remaining <= 0) return;
+    const excludeIds = relatedArticles.map((a) => a._id).concat([selfId]);
+    const found = await Article.find({ ...filter, _id: { $nin: excludeIds }, language: articleLanguage })
+      .select(fallbackFields)
+      .sort({ publishedAt: -1 })
+      .limit(remaining)
+      .lean();
+    relatedArticles = relatedArticles.concat(found.map((a) => ({ ...a, similarity })));
+  };
+  if (relatedArticles.length < RELATED_MAX_LIMIT) {
+    // Same category, different source; then same source; then anything in the language.
+    await fillFrom({ category: baseArticle.category, sourceId: { $ne: baseArticle.sourceId } }, 0.7);
+    await fillFrom({ sourceId: baseArticle.sourceId }, 0.5);
+    await fillFrom({}, 0.3);
+  }
+
+  const articles = relatedArticles.map((article) => {
+    // Remove embeddings from the response to reduce payload size
+    const { embedding_pca, embedding, sourceInfo, ...cleanArticle } = article;
+    return { ...cleanArticle, similarity: article.similarity || 0 };
+  });
+
+  console.log(
+    `🔗 related pool for ${id}: ${articles.length} stories in ${Date.now() - startedAt}ms (vector search ${searchMs}ms, last ${RELATED_SEARCH_DAYS} days, lang=${articleLanguage})`
+  );
+  return { language: articleLanguage, articles };
+}
+
+/**
+ * Related stories are searched among the last RELATED_SEARCH_DAYS days (counted
+ * back from the article's own publish date), exactly, instead of approximately
+ * among every article ever stored.
+ *
+ * The approximate search walks an index over all ~700k articles. Searches are
+ * rare, so that index is mostly not in memory when one arrives: measured at
+ * 1-3.4 s per article opened. A recent window is a few thousand vectors per
+ * language, small enough to compare exactly and to stay in memory.
+ */
+const RELATED_SEARCH_DAYS = 30;
+const RELATED_MAX_LIMIT = 20;
+
+// One pool per article for every reader and every `limit`: the article page
+// (limit 8) and the home carousel (limit 5) ask at the same moment, and used
+// to run one search each. Concurrent requests share one load.
+const relatedMemo = createSwrMemo({
+  load: loadRelatedPool,
+  ttlMs: 15 * 60 * 1000,
+  maxStaleMs: 60 * 60 * 1000,
+  // Keyed by an id from the URL of a public endpoint; a pool holds full
+  // article bodies, so keep the count modest.
+  maxEntries: 100,
+});
+
 articleRouter.get('/related/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const limit = Math.min(parseInt(req.query.limit) || 5, 20); // Max 20 related articles
+    const limit = Math.min(parseInt(req.query.limit) || 5, RELATED_MAX_LIMIT);
 
-    console.log(`🔍 Fetching related articles for: ${id}, limit: ${limit}`);
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(404).json({ message: 'Article not found' });
+    }
 
     // Optional auth (P3-4): if the caller sent a JWT, decode it and pull
     // the user's disliked articles + categories so we can filter them
     // out of the carousel. Unauthenticated callers get the unfiltered
     // result (existing behavior preserved).
-    let dislikedArticleObjectIds = [];
+    let dislikedArticleIds = [];
     let dislikedCategorySet = null;
     try {
       const authHeader = req.headers.authorization;
@@ -5288,10 +5533,7 @@ articleRouter.get('/related/:id', async (req, res) => {
             .select('disliked_articles disliked_categories')
             .lean();
           if (user) {
-            dislikedArticleObjectIds = (user.disliked_articles || [])
-              .slice(0, 500)
-              .map((aid) => (typeof aid === 'string' ? new mongoose.Types.ObjectId(aid) : aid))
-              .filter(Boolean);
+            dislikedArticleIds = (user.disliked_articles || []).slice(0, 500);
             dislikedCategorySet = new Set(user.disliked_categories || []);
           }
         }
@@ -5300,192 +5542,20 @@ articleRouter.get('/related/:id', async (req, res) => {
       // Non-fatal: just serve unfiltered.
       console.warn('⚠️ related/:id auth decode failed:', err.message);
     }
-    const hasDislikedCats = dislikedCategorySet && dislikedCategorySet.size > 0;
 
-    // Get the base article with its embedding
-    const baseArticle = await Article.findById(id).select('title category language sourceId embedding_pca').lean();
-    if (!baseArticle) {
+    const { value: pool, state } = await relatedMemo.get(id);
+    if (!pool) {
       return res.status(404).json({ message: 'Article not found' });
     }
 
-    // Use article's language, default to 'english' if not set
-    const articleLanguage = baseArticle.language || 'english';
-    console.log(`📰 Base article: "${baseArticle.title?.slice(0, 50)}..." Category: ${baseArticle.category}, Language: ${articleLanguage}`);
-
-    let relatedArticles = [];
-
-    // Method 1: Try MongoDB Vector Search with $vectorSearch if embedding exists
-    if (baseArticle.embedding_pca && baseArticle.embedding_pca.length === 128) {
-      console.log('🔍 Using MongoDB Vector Search with PCA embeddings');
-
-      try {
-        // Use $vectorSearch aggregation for efficient similarity search
-        const vectorResults = await Article.aggregate([
-          {
-            $vectorSearch: {
-              index: VECTOR_INDEX,
-              path: "embedding_pca",
-              queryVector: baseArticle.embedding_pca,
-              numCandidates: limit * 10,
-              limit: limit * 3,
-              filter: {
-                language: articleLanguage // Filter by same language (requires Atlas index to have language as filter field)
-              }
-            }
-          },
-          // Exclude current article + disliked articles + disliked categories.
-          // Atlas $vectorSearch's `filter` param only supports a small subset
-          // of operators, so we apply user-specific dislikes here as a $match
-          // stage rather than baking them into the index pre-filter.
-          {
-            $match: {
-              _id: {
-                $ne: new mongoose.Types.ObjectId(id),
-                ...(dislikedArticleObjectIds.length > 0 ? { $nin: dislikedArticleObjectIds } : {}),
-              },
-              ...(hasDislikedCats
-                ? { category: { $nin: [...dislikedCategorySet] } }
-                : {}),
-            }
-          },
-          { $addFields: { similarity: { $meta: "vectorSearchScore" } } },
-          {
-            $lookup: {
-              from: 'sources',
-              localField: 'sourceId',
-              foreignField: '_id',
-              as: 'sourceInfo',
-              pipeline: [
-                { $project: { name: 1, icon: 1, groupName: 1 } }
-              ]
-            }
-          },
-          {
-            $addFields: {
-              sourceName: { $arrayElemAt: ['$sourceInfo.name', 0] },
-              sourceIcon: { $arrayElemAt: ['$sourceInfo.icon', 0] },
-              sourceGroupName: { $arrayElemAt: ['$sourceInfo.groupName', 0] }
-            }
-          },
-          {
-            $project: {
-              _id: 1,
-              title: 1,
-              content: 1,
-              contentFormat: 1,
-              category: 1,
-              language: 1,
-              sourceId: 1,
-              sourceName: 1,
-              sourceIcon: 1,
-              sourceGroupName: 1,
-              publishedAt: 1,
-              image: 1,
-              url: 1,
-              viewCount: 1,
-              likes: 1,
-              dislikes: 1,
-              commentCount: 1,
-              similarity: 1
-            }
-          },
-          { $limit: limit }
-        ]);
-
-        relatedArticles = vectorResults;
-        console.log(`✅ Vector search returned ${relatedArticles.length} articles with similarities: ${relatedArticles.slice(0, 3).map(a => a.similarity?.toFixed(3) || 'N/A').join(', ')}`);
-      } catch (vectorError) {
-        console.warn(`⚠️ Vector search failed, falling back to category-based: ${vectorError.message}`);
-        // Fall through to fallback method
-      }
-    }
-
-    // Method 2: Fallback - category + language based similarity
-    if (relatedArticles.length < limit) {
-      console.log('🔍 Using category/language-based similarity as fallback');
-
-      // Build a reusable "respect user dislikes" filter for the fallback paths.
-      const dislikedCategoryFilter = hasDislikedCats
-        ? { category: { $nin: [...dislikedCategorySet] } }
-        : {};
-      const buildIdNin = (excludeIdObjs) => {
-        const combined = [...excludeIdObjs, ...dislikedArticleObjectIds];
-        return combined.length > 0 ? { _id: { $nin: combined } } : {};
-      };
-
-      const remaining = limit - relatedArticles.length;
-      const excludeIds = relatedArticles.map(a => a._id.toString()).concat([id]);
-      const excludeIdObjs = excludeIds.map(eid => new mongoose.Types.ObjectId(eid));
-
-      // First try same category + language, different source.
-      // Skip this branch if the user has disliked the base article's category.
-      let categoryArticles = [];
-      if (!hasDislikedCats || !dislikedCategorySet.has(baseArticle.category)) {
-        categoryArticles = await Article.find({
-          ...buildIdNin(excludeIdObjs),
-          category: baseArticle.category,
-          language: articleLanguage,
-          sourceId: { $ne: baseArticle.sourceId }
-        })
-          .select('title content category language sourceId publishedAt image url viewCount likes dislikes commentCount')
-          .sort({ publishedAt: -1 })
-          .limit(remaining)
-          .lean();
-      }
-
-      relatedArticles = relatedArticles.concat(categoryArticles.map(a => ({ ...a, similarity: 0.7 })));
-
-      // If still not enough, try same source + language
-      if (relatedArticles.length < limit) {
-        const stillRemaining = limit - relatedArticles.length;
-        const newExcludeIdObjs = relatedArticles.map(a => new mongoose.Types.ObjectId(a._id.toString())).concat([new mongoose.Types.ObjectId(id)]);
-
-        const sourceArticles = await Article.find({
-          ...buildIdNin(newExcludeIdObjs),
-          ...dislikedCategoryFilter,
-          sourceId: baseArticle.sourceId,
-          language: articleLanguage
-        })
-          .select('title content category language sourceId publishedAt image url viewCount likes dislikes commentCount')
-          .sort({ publishedAt: -1 })
-          .limit(stillRemaining)
-          .lean();
-
-        relatedArticles = relatedArticles.concat(sourceArticles.map(a => ({ ...a, similarity: 0.5 })));
-      }
-
-      // Last resort: same language, any category (still filtered)
-      if (relatedArticles.length < limit) {
-        const stillRemaining = limit - relatedArticles.length;
-        const newExcludeIdObjs = relatedArticles.map(a => new mongoose.Types.ObjectId(a._id.toString())).concat([new mongoose.Types.ObjectId(id)]);
-
-        const languageArticles = await Article.find({
-          ...buildIdNin(newExcludeIdObjs),
-          ...dislikedCategoryFilter,
-          language: articleLanguage
-        })
-          .select('title content category language sourceId publishedAt image url viewCount likes dislikes commentCount')
-          .sort({ publishedAt: -1 })
-          .limit(stillRemaining)
-          .lean();
-
-        relatedArticles = relatedArticles.concat(languageArticles.map(a => ({ ...a, similarity: 0.3 })));
-      }
-    }
-
-    // Clean up the results - return complete article objects
-    const finalResults = relatedArticles.slice(0, limit).map(article => {
-      // Remove embedding_pca from response to reduce payload size
-      const { embedding_pca, embedding, sourceInfo, ...cleanArticle } = article;
-      return {
-        ...cleanArticle,
-        similarity: article.similarity || 0
-      };
+    const finalResults = selectRelatedForReader(pool.articles, {
+      limit,
+      dislikedArticleIds,
+      dislikedCategories: dislikedCategorySet,
     });
 
-    console.log(`✅ Returning ${finalResults.length} related articles (language: ${articleLanguage})`);
+    res.setHeader('X-Cache', state === 'fresh' ? 'hit' : state);
     res.json(finalResults);
-
   } catch (error) {
     console.error('Error fetching related articles:', error);
     res.status(500).json({ message: 'Error fetching related articles', error: error.message });
@@ -5640,10 +5710,10 @@ articleRouter.post('/:id/unmark-breaking', requireAdmin, async (req, res) => {
 // to newest articles when no view data exists yet. Mirrors /recent's source
 // enrichment so the client gets sourceName/sourceIcon/sourceGroupName.
 // NOTE: must be declared before the `/:id` catch-all or it gets swallowed.
-const TRENDING_CACHE_TTL = 300; // 5 min
+const TRENDING_FRESH_MS = 5 * 60 * 1000; // serve from memory, no I/O
+const TRENDING_MAX_STALE_MS = 60 * 60 * 1000; // older than this is reloaded inline
 const TRENDING_WINDOW_MS = 3 * 24 * 60 * 60 * 1000; // 72h
 const TRENDING_MAX = 20;
-const trendingCacheKey = (language) => `articles:trending:${language}`;
 
 const TRENDING_SOURCE_LOOKUP = [
   {
@@ -5689,57 +5759,63 @@ const TRENDING_SOURCE_LOOKUP = [
   },
 ];
 
-articleRouter.get('/trending', async (req, res) => {
-  try {
-    const language = (req.query.language || 'english').toLowerCase();
-    const limit = Math.min(Math.max(1, parseInt(req.query.limit) || 6), TRENDING_MAX);
+/**
+ * The trending list for one language. The same for every reader, so each
+ * instance keeps it in memory (utils/swrMemo.js), like /recent. It used to
+ * live in Redis, ~230 ms away: a hit cost a Redis round trip, and a miss
+ * (every 5 minutes per language) cost ~1-1.5 s, because the handler waited
+ * for the Redis read, the query and the Redis write before answering.
+ */
+async function loadTrendingArticles(language) {
+  const since = new Date(Date.now() - TRENDING_WINDOW_MS);
 
-    try {
-      const cached = await redis.get(trendingCacheKey(language));
-      if (cached) {
-        res.setHeader('X-Cache', 'hit');
-        return res.json(JSON.parse(cached).slice(0, limit));
-      }
-    } catch (err) {
-      // Fall through to direct query
-    }
+  // Primary: recent articles that have views, reranked by velocity in JS.
+  let pool = await Article.aggregate([
+    { $match: { language, publishedAt: { $gte: since }, viewCount: { $gt: 0 } } },
+    { $sort: { viewCount: -1 } },
+    { $limit: 100 },
+    ...TRENDING_SOURCE_LOOKUP,
+  ]);
 
-    const since = new Date(Date.now() - TRENDING_WINDOW_MS);
-
-    // Primary: recent articles that have views, reranked by velocity in JS.
-    let pool = await Article.aggregate([
-      { $match: { language, publishedAt: { $gte: since }, viewCount: { $gt: 0 } } },
-      { $sort: { viewCount: -1 } },
-      { $limit: 100 },
+  if (pool.length > 0) {
+    pool = pool
+      .map((a) => {
+        const ageHours = Math.max(0.5, (Date.now() - new Date(a.publishedAt).getTime()) / 3.6e6);
+        return { ...a, velocity: (a.viewCount || 0) / ageHours };
+      })
+      .sort((a, b) => b.velocity - a.velocity);
+  } else {
+    // Fallback: brand-new content with no views yet → newest first.
+    pool = await Article.aggregate([
+      { $match: { language, publishedAt: { $gte: since } } },
+      { $sort: { publishedAt: -1 } },
+      { $limit: TRENDING_MAX },
       ...TRENDING_SOURCE_LOOKUP,
     ]);
+  }
 
-    if (pool.length > 0) {
-      pool = pool
-        .map((a) => {
-          const ageHours = Math.max(0.5, (Date.now() - new Date(a.publishedAt).getTime()) / 3.6e6);
-          return { ...a, velocity: (a.viewCount || 0) / ageHours };
-        })
-        .sort((a, b) => b.velocity - a.velocity);
-    } else {
-      // Fallback: brand-new content with no views yet → newest first.
-      pool = await Article.aggregate([
-        { $match: { language, publishedAt: { $gte: since } } },
-        { $sort: { publishedAt: -1 } },
-        { $limit: TRENDING_MAX },
-        ...TRENDING_SOURCE_LOOKUP,
-      ]);
-    }
+  return pool.slice(0, TRENDING_MAX);
+}
 
-    const trending = pool.slice(0, TRENDING_MAX);
+const trendingMemo = createSwrMemo({
+  load: loadTrendingArticles,
+  ttlMs: TRENDING_FRESH_MS,
+  maxStaleMs: TRENDING_MAX_STALE_MS,
+  // `language` comes straight from the query string of a public endpoint.
+  maxEntries: 12,
+});
+// Reload slightly before the lists go stale so readers never wait on the query.
+setInterval(warmTrendingCache, TRENDING_FRESH_MS - 30 * 1000);
 
-    try {
-      await redis.set(trendingCacheKey(language), JSON.stringify(trending), 'EX', TRENDING_CACHE_TTL);
-    } catch (err) {
-      // Non-fatal
-    }
+// X-Cache: hit (fresh copy) | stale (served, reloading in the background) |
+// miss (loaded from Mongo for this request).
+articleRouter.get('/trending', async (req, res) => {
+  try {
+    const language = String(req.query.language || 'english').toLowerCase();
+    const limit = Math.min(Math.max(1, parseInt(req.query.limit) || 6), TRENDING_MAX);
 
-    res.setHeader('X-Cache', 'miss');
+    const { value: trending, state } = await trendingMemo.get(language);
+    res.setHeader('X-Cache', state === 'fresh' ? 'hit' : state);
     return res.json(trending.slice(0, limit));
   } catch (error) {
     console.error('❌ /articles/trending error:', error);
