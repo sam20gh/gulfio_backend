@@ -32,6 +32,21 @@ function smallestGap(list) {
   });
   return min;
 }
+/**
+ * With fill: true when no group goes over its cap while an ordinary (not muted)
+ * article from a group still under its cap is waiting further down.
+ */
+function capBrokenLast(filled, cap) {
+  const count = new Map();
+  let firstOver = -1;
+  for (let i = 0; i < filled.length; i++) {
+    const g = filled[i].sourceGroupName;
+    count.set(g, (count.get(g) || 0) + 1);
+    if (count.get(g) > cap) { firstOver = i; count.set(g, cap); break; }
+  }
+  if (firstOver < 0) return true;
+  return filled.slice(firstOver + 1).every((a) => a.muted || (count.get(a.sourceGroupName) || 0) >= cap);
+}
 function largestGroup(list) {
   const count = new Map();
   for (const a of list) count.set(a.sourceGroupName, (count.get(a.sourceGroupName) || 0) + 1);
@@ -121,9 +136,19 @@ console.log('fill');
   const out = interleaveBySourceGroup(pool, { minGap: 2, perGroupCap: 8, fill: true });
   assert(out.length === pool.length && new Set(out).size === pool.length, 'every article comes back exactly once');
   assert(seq(out.slice(0, 2)) === 'AB', 'the spaced part still leads');
-  const tail = out.slice(2);
+  assert(seq(out.slice(0, 10)) === 'ABAB' + 'A'.repeat(6), 'then the articles still under the cap, least recently placed source first');
+  const tail = out.slice(10);
   const order = new Map(pool.map((a, i) => [a, i]));
-  assert(tail.every((a, i) => i === 0 || order.get(tail[i - 1]) < order.get(a)), 'the tail keeps the incoming order');
+  assert(tail.every((a, i) => i === 0 || order.get(tail[i - 1]) < order.get(a)), 'the over-cap remainder keeps the incoming order');
+
+  // The real case: seven sources that can supply exactly 20 at three each, the small ones ranked low.
+  // Spacing places 18 (the third E and third X are too close to their second); the last two slots
+  // used to go to the leading source's fourth and fifth articles.
+  const order7 = 'VVFVDFGVVFDGVDG'.split('').map((g) => make(g, 1)[0]);
+  const exact = [...order7, ...make('V', 30), ...make('E', 3), ...make('R', 2), ...make('X', 11)];
+  const page = interleaveBySourceGroup(exact, { minGap: 3, perGroupCap: 3, fill: true }).slice(0, 20);
+  assert(largestGroup(page) === 3 && new Set(page.map((a) => a.sourceGroupName)).size === 7, `a pool that can fill the page within the cap does so (${seq(page)})`);
+  assert(seq(page) === 'VFDGVFDGVERXFDGERX' + 'EX' && smallestGap(page.slice(0, 18)) >= 3, '…and the gap is only bent for the last two slots');
   const capped = interleaveBySourceGroup([...make('A', 5), ...make('B', 5), ...make('C', 5), ...make('D', 5)], { minGap: 3, perGroupCap: 3, fill: true });
   assert(capped.length === 20 && smallestGap(capped.slice(0, 12)) >= 3 && largestGroup(capped.slice(0, 12)) === 3, 'page-1 settings (gap 3, cap 3): 12 spaced articles, the rest appended');
 }
@@ -149,6 +174,7 @@ console.log('randomized pools (400 pools, 1–12 sources, gap 1–3, cap 2–8)'
   let noDupes = true;
   let maximal = true;
   let fillOk = true;
+  let capLastOk = true;
   let longer = 0;
   for (let t = 0; t < 400; t++) {
     const groups = 1 + Math.floor(rand() * 12);
@@ -188,6 +214,7 @@ console.log('randomized pools (400 pools, 1–12 sources, gap 1–3, cap 2–8)'
 
     const filled = interleaveBySourceGroup(pool, { ...opts, fill: true });
     if (filled.length !== pool.length || new Set(filled).size !== pool.length || !out.every((a, i) => filled[i] === a)) fillOk = false;
+    if (!capBrokenLast(filled, opts.perGroupCap)) capLastOk = false;
   }
   assert(gapOk, 'the gap is never broken');
   assert(capOk, 'the cap is never exceeded');
@@ -196,6 +223,7 @@ console.log('randomized pools (400 pools, 1–12 sources, gap 1–3, cap 2–8)'
   assert(longer > 0, `…and ${longer} of 400 pools now place more articles`);
   assert(maximal, 'it stops only when no remaining article can be appended');
   assert(fillOk, 'fill returns every article once, with the spaced part first');
+  assert(capLastOk, 'fill goes over a cap only once no article under its cap is left');
 }
 
 console.log('muted sources (isDemoted)');
@@ -236,7 +264,7 @@ console.log('muted sources (isDemoted)');
   // Randomized pools: invariants.
   let seed = 4242;
   const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
-  let sameWhenNone = true, gapOk = true, capOk = true, noDupes = true, orderOk = true, fillOrderOk = true, pageNotShorter = true, pageValid = true, maximal = true, fillAll = true;
+  let sameWhenNone = true, gapOk = true, capOk = true, noDupes = true, orderOk = true, fillOrderOk = true, pageNotShorter = true, pageValid = true, maximal = true, fillAll = true, fillCapLast = true;
   let changed = 0, shorterTotal = 0, fellBack = 0;
   for (let t = 0; t < 400; t++) {
     const groups = 2 + Math.floor(rand() * 7);
@@ -284,6 +312,7 @@ console.log('muted sources (isDemoted)');
     // With fill: a muted article never comes out ahead of a better-ranked ordinary one.
     const filled = interleaveBySourceGroup(pool, { ...opts, fill: true, isDemoted });
     if (filled.length !== pool.length || new Set(filled).size !== pool.length) fillAll = false;
+    if (!capBrokenLast(filled, opts.perGroupCap)) fillCapLast = false;
     let bestOrdinaryStillToCome = Infinity;
     for (let i = filled.length - 1; i >= 0; i--) {
       const a = filled[i];
@@ -313,6 +342,7 @@ console.log('muted sources (isDemoted)');
   assert(maximal, 'it still stops only when no remaining article can be appended');
   assert(fillAll, 'fill still returns every article once');
   assert(fillOrderOk, 'with fill, no muted article comes out ahead of a better-ranked ordinary one');
+  assert(fillCapLast, 'with fill, an ordinary source goes over its cap only once no ordinary article under its cap is left');
   assert(orderOk, 'without fill, a muted article goes ahead of a better-ranked ordinary one only when that one was blocked by its gap');
 }
 

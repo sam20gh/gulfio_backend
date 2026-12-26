@@ -20,9 +20,20 @@
  * A B C A B C … fills the page without breaking the gap.
  *
  * `fill` keeps the total count intact by appending whatever could not be
- * placed (cap or gap) at the tail, in the incoming order. Sparse pools
- * (low-volume languages, small fallback queries) would otherwise return a
- * visibly short page; clustered items at the bottom beat missing items.
+ * placed (cap or gap) at the tail. Sparse pools (low-volume languages, small
+ * fallback queries) would otherwise return a visibly short page; clustered
+ * items at the bottom beat missing items.
+ *
+ * The tail bends the gap before it breaks the cap. It used to be the
+ * leftovers in rank order, whatever their source. A first page whose seven
+ * sources could supply exactly 20 articles at three each placed only 18 —
+ * the third article of two small sources sat too close to their second —
+ * and the last two slots went to the best-ranked leftovers: a fourth and a
+ * fifth article from the source that already led the page. So the tail now
+ * starts with the articles still under their cap, each time taking the
+ * source that was placed longest ago (best rank on a tie), and only then
+ * appends the rest in rank order. A pool that can fill the page within the
+ * cap therefore always does.
  *
  * `isDemoted` marks articles the reader asked to see less of (muted
  * sources). Spacing looks for "a different source", which used to pull those
@@ -131,12 +142,41 @@ function interleaveBySourceGroup(
         continue;
       }
       // Nothing fit this round, so nothing will fit in the next one either.
+      waiting = stillWaiting;
       break;
     }
     waiting = stillWaiting;
   }
 
   if (fill && out.length < scored.length) {
+    // Under the cap but blocked by the gap: these go first, least recently
+    // placed source first. Demoted articles are left for the rank-ordered
+    // part below, which keeps them behind every better-ranked ordinary one.
+    let pending = demoted ? waiting.filter((a) => !demoted(a)) : waiting;
+    while (pending.length > 0) {
+      const underCap = [];
+      let best = null;
+      let bestDistance = -1;
+      for (const a of pending) {
+        const g = groupOf(a);
+        if ((groupCount.get(g) || 0) >= perGroupCap) continue;
+        underCap.push(a);
+        const last = lastIdx.get(g);
+        const distance = last === undefined ? Infinity : out.length - 1 - last;
+        if (distance > bestDistance) {
+          best = a;
+          bestDistance = distance;
+        }
+      }
+      if (!best) break;
+
+      const g = groupOf(best);
+      out.push(best);
+      groupCount.set(g, (groupCount.get(g) || 0) + 1);
+      lastIdx.set(g, out.length - 1);
+      pending = underCap.filter((a) => a !== best);
+    }
+
     const placedSet = new Set(out);
     for (const a of scored) {
       if (!placedSet.has(a)) out.push(a);
