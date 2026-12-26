@@ -15,6 +15,8 @@ const { requireStudio, requireAdmin, assertSource } = require('../middleware/stu
 const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
+const { createPollPrewarmer } = require('../utils/pollPrewarm');
+const pollService = require('../services/pollService');
 const {
   RELATED_POOL_SIZE,
   selectRelatedForReader,
@@ -2292,7 +2294,44 @@ articleRouter.get('/perf-test', auth, ensureMongoUser, async (req, res) => {
 //     }
 //   }
 // });
-articleRouter.get('/personalized-light', auth, ensureMongoUser, async (req, res) => {
+// ---- Poll pre-generation -------------------------------------------------
+// A story's poll is written by the LLM (~2 s). Left to the first open of the
+// article, that is what the reader waits for. Instead, the first stories of
+// a reader's first feed page get their polls written in the background as
+// the page goes out, within the limits documented in utils/pollPrewarm.js.
+// Set POLL_PREWARM=off to turn this off; polls are then written on open.
+const POLL_PREWARM_ENABLED = process.env.POLL_PREWARM !== 'off';
+const pollPrewarmer = createPollPrewarmer({
+  findExisting: pollService.articlesWithPolls,
+  generate: pollService.pregeneratePoll,
+  perPage: 12,
+  perHour: 200,
+  concurrency: 2,
+  onEvent: (name, detail) => {
+    if (name === 'paused') {
+      console.warn('⚠️ poll pre-generation paused for 10 minutes after repeated failures');
+    } else if (name === 'budget') {
+      console.warn(`⚠️ poll pre-generation reached its hourly limit (${detail.perHour})`);
+    } else if (name === 'error') {
+      console.warn('⚠️ poll pre-generation lookup failed:', detail.message);
+    }
+  },
+});
+
+/** Offers the stories of a first feed page to the poll queue as the response goes out. */
+function prewarmPollsForFirstPage(req, res, next) {
+  if (!POLL_PREWARM_ENABLED || (parseInt(req.query.page) || 1) !== 1) return next();
+  const sendJson = res.json.bind(res);
+  res.json = (body) => {
+    const sent = sendJson(body);
+    if (res.statusCode < 400 && Array.isArray(body)) {
+      pollPrewarmer.enqueue(body.map((article) => article && article._id));
+    }
+    return sent;
+  };
+  return next();
+}
+articleRouter.get('/personalized-light', auth, ensureMongoUser, prewarmPollsForFirstPage, async (req, res) => {
   const startTime = Date.now();
   const limit = Math.min(parseInt(req.query.limit) || 20, 50);
 

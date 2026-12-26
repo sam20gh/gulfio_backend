@@ -3,100 +3,10 @@ const router = express.Router();
 const mongoose = require('mongoose');
 const Poll = require('../models/Poll');
 const PollVote = require('../models/PollVote');
-const Article = require('../models/Article');
 const auth = require('../middleware/auth');
 const optionalAuth = require('../middleware/optionalAuth');
 const PointsService = require('../services/pointsService');
-const { chatCompletionJSON } = require('../services/openaiClient');
-
-const POLL_MODEL = 'gpt-4o-mini';
-
-const FALLBACK_QUESTIONS = {
-    english: {
-        question: 'What’s your take on this story?',
-        options: [
-            { id: 'a', label: 'Great news' },
-            { id: 'b', label: 'Concerning' },
-            { id: 'c', label: 'Not sure yet' },
-        ],
-    },
-    arabic: {
-        question: 'ما رأيك في هذا الخبر؟',
-        options: [
-            { id: 'a', label: 'خبر رائع' },
-            { id: 'b', label: 'مقلق' },
-            { id: 'c', label: 'لست متأكداً بعد' },
-        ],
-    },
-    farsi: {
-        question: 'نظر شما درباره این خبر چیست؟',
-        options: [
-            { id: 'a', label: 'خبر خوبی است' },
-            { id: 'b', label: 'نگران‌کننده' },
-            { id: 'c', label: 'هنوز مطمئن نیستم' },
-        ],
-    },
-};
-
-function fallbackFor(language) {
-    return FALLBACK_QUESTIONS[language] || FALLBACK_QUESTIONS.english;
-}
-
-/** Strip HTML/markdown-ish noise and cap length for the prompt */
-function excerpt(text, max = 1500) {
-    return String(text || '')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, max);
-}
-
-/**
- * Generate an opinion poll for an article via the LLM.
- * Returns { question, options: [{id,label}], origin }.
- */
-async function generatePollContent(article) {
-    const language = article.language || 'english';
-    try {
-        const { content } = await chatCompletionJSON({
-            model: POLL_MODEL,
-            temperature: 0.6,
-            max_tokens: 250,
-            response_format: { type: 'json_object' },
-            timeout: 12000,
-            messages: [
-                {
-                    role: 'system',
-                    content:
-                        'You write one-tap reader polls for a Gulf news app. Given an article, produce ONE short, neutral opinion or prediction question a reader can answer instantly, with 2-4 mutually exclusive answer options (max 5 words each). Never take sides on sensitive political, religious or ethnic topics — for those, ask about impact or interest instead. Write the question and options in the SAME language as the article. Respond as JSON: {"question": string, "options": [string, ...]}',
-                },
-                {
-                    role: 'user',
-                    content: `Language: ${language}\nTitle: ${article.title}\n\n${excerpt(article.content)}`,
-                },
-            ],
-        });
-
-        const parsed = JSON.parse(content);
-        const labels = Array.isArray(parsed.options)
-            ? parsed.options.map((o) => String(typeof o === 'object' ? o.label || o.text || '' : o).trim()).filter(Boolean)
-            : [];
-
-        if (!parsed.question || labels.length < 2) {
-            throw new Error('LLM returned unusable poll content');
-        }
-
-        return {
-            question: String(parsed.question).trim(),
-            options: labels.slice(0, 4).map((label, i) => ({ id: 'abcd'[i], label: label.slice(0, 60) })),
-            origin: 'generated',
-        };
-    } catch (err) {
-        console.warn('⚠️ Poll generation failed, using fallback:', err.message);
-        const fb = fallbackFor(language);
-        return { ...fb, origin: 'fallback' };
-    }
-}
+const { findOrCreatePoll } = require('../services/pollService');
 
 function serializePoll(poll, userVote) {
     return {
@@ -111,7 +21,7 @@ function serializePoll(poll, userVote) {
 
 /**
  * GET /api/polls/article/:articleId
- * Returns the article's poll, generating it on first request.
+ * Returns the article's poll, generating it if it has not been written yet.
  * Guests (admin key, no JWT) get the poll without userVote.
  */
 // Public read so signed-out readers see the poll; userVote is only filled when a token is sent.
@@ -122,33 +32,10 @@ router.get('/article/:articleId', optionalAuth, async (req, res) => {
     }
 
     try {
-        let poll = await Poll.findOne({ articleId });
-
-        if (!poll) {
-            const article = await Article.findById(articleId)
-                .select('title content language category')
-                .lean();
-            if (!article) return res.status(404).json({ message: 'Article not found' });
-
-            const generated = await generatePollContent(article);
-            try {
-                poll = await Poll.create({
-                    articleId,
-                    question: generated.question,
-                    options: generated.options.map((o) => ({ ...o, votes: 0 })),
-                    language: article.language || 'english',
-                    category: article.category,
-                    origin: generated.origin,
-                });
-            } catch (createErr) {
-                // E11000: a concurrent request created it first — use theirs
-                if (createErr.code === 11000) {
-                    poll = await Poll.findOne({ articleId });
-                } else {
-                    throw createErr;
-                }
-            }
-        }
+        // Usually already written while the story sat in the reader's feed
+        // (see utils/pollPrewarm.js); otherwise generated here, on first open.
+        const { poll, reason } = await findOrCreatePoll(articleId);
+        if (reason === 'no-article') return res.status(404).json({ message: 'Article not found' });
 
         if (!poll || poll.status !== 'active') {
             return res.status(404).json({ message: 'No poll for this article' });
