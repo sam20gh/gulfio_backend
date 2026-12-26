@@ -16,6 +16,7 @@ const redis = require('../utils/redis');
 const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
 const { createStepTimer, NO_TIMER, formatSteps } = require('../utils/stepTimer');
+const { interleaveBySourceGroup } = require('../utils/sourceInterleave');
 const { getDeepSeekEmbedding } = require('../utils/deepseek');
 const { fromVector, toVector } = require('../utils/vector');
 const { searchArticles, findInContent } = require('../utils/atlasSearch');
@@ -1192,86 +1193,7 @@ function maybeInjectExploration(page, fullPool, ctx) {
   return true;
 }
 
-/**
- * Interleave articles by source group so consecutive items don't come from
- * the same source, without throwing away total count.
- *
- * `minGap` is the minimum number of other articles that must separate two
- * articles from the same group. `perGroupCap` is a soft ceiling per group —
- * generous, just prevents one source from dominating the whole feed.
- *
- * Preserves the incoming relevance order as much as possible: high-scored
- * articles still appear early; only those that would bunch with a recent
- * same-group article are deferred to a second pass.
- *
- * Complexity: **O(n)** total. Each candidate is processed at most twice
- * (once in pass 1, possibly once in pass 2). All inner ops are O(1):
- * Map.get / Map.set, single arithmetic on out.length and the cached
- * lastIdx. Measured ~28μs for n=240, ~200μs at n=25k — i.e. negligible
- * relative to any other step in the pipeline. A heap-based variant was
- * considered (P2-4 in the roadmap) and rejected: heap ops are
- * O(log k) > O(1), and the heap doesn't reduce candidate count — it
- * would be slower at every realistic n.
- */
-function interleaveBySourceGroup(scored, { minGap = 2, perGroupCap = 8, fill = false } = {}) {
-  if (!scored?.length) return scored;
-
-  const groupCount = new Map();
-  const lastIdx = new Map();
-  const out = [];
-  const deferred = [];
-  const overflow = [];
-
-  const groupOf = (a) =>
-    a.sourceGroupName || (a.sourceId ? a.sourceId.toString() : 'unknown');
-
-  // Pass 1: greedy placement with gap enforcement
-  for (const a of scored) {
-    const g = groupOf(a);
-    if ((groupCount.get(g) || 0) >= perGroupCap) {
-      if (fill) overflow.push(a);
-      continue;
-    }
-
-    const last = lastIdx.get(g);
-    if (last !== undefined && out.length - 1 - last < minGap) {
-      deferred.push(a);
-      continue;
-    }
-
-    out.push(a);
-    groupCount.set(g, (groupCount.get(g) || 0) + 1);
-    lastIdx.set(g, out.length - 1);
-  }
-
-  // Pass 2: append deferred articles where the gap now allows
-  for (const a of deferred) {
-    const g = groupOf(a);
-    if ((groupCount.get(g) || 0) >= perGroupCap) {
-      if (fill) overflow.push(a);
-      continue;
-    }
-
-    const last = lastIdx.get(g);
-    if (last === undefined || out.length - 1 - last >= minGap) {
-      out.push(a);
-      groupCount.set(g, (groupCount.get(g) || 0) + 1);
-      lastIdx.set(g, out.length - 1);
-    } else if (fill) {
-      overflow.push(a);
-    }
-  }
-
-  // fill mode: keep total count intact by appending cap/gap rejects at the
-  // tail. Sparse pools (low-volume languages, small fallback queries) would
-  // otherwise return a visibly short page; clustered items at the bottom
-  // beat missing items.
-  if (fill && overflow.length > 0) {
-    out.push(...overflow);
-  }
-
-  return out;
-}
+// interleaveBySourceGroup lives in utils/sourceInterleave.js (pure, unit-tested).
 
 /**
  * Greedy Maximal Marginal Relevance over the top of the scored pool.

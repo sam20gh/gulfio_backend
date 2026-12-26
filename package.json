@@ -50,6 +50,7 @@
     "test:swr-memo": "node tests/swrMemo.test.js",
     "test:compression": "node tests/responseCompression.test.js",
     "test:step-timer": "node tests/stepTimer.test.js",
+    "test:interleave": "node tests/sourceInterleave.test.js",
     "add-indexes": "node scripts/addMongoIndexes.js",
     "add-user-follow-index": "node scripts/addUserFollowIndex.js",
     "precompute-recommendations": "node scripts/precomputeRecommendations.js",
