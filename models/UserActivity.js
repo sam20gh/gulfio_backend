@@ -14,6 +14,9 @@ const userActivitySchema = new mongoose.Schema({
     treatment: { type: String, default: 'control' },
 });
 userActivitySchema.index({ userId: 1 });
+// The videos feed reads "reels this viewer watched in the last 14 days, newest first"
+// on every page — this serves it without touching other people's records.
+userActivitySchema.index({ userId: 1, contentType: 1, eventType: 1, timestamp: -1 });
 userActivitySchema.index({ articleId: 1 });
 userActivitySchema.index({ reelId: 1 });
 userActivitySchema.index({ contentType: 1, timestamp: -1 });

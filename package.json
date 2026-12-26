@@ -55,6 +55,7 @@
     "test:pool-variety": "node tests/poolVariety.test.js",
     "test:related": "node tests/relatedArticles.test.js",
     "test:poll-prewarm": "node tests/pollPrewarm.test.js",
+    "test:reel-feed": "node tests/reelFeedMix.test.js",
     "add-indexes": "node scripts/addMongoIndexes.js",
     "add-user-follow-index": "node scripts/addUserFollowIndex.js",
     "precompute-recommendations": "node scripts/precomputeRecommendations.js",

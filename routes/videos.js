@@ -43,6 +43,8 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 const router = express.Router();
 const { requireStudio, assertSource } = require('../middleware/studioAuth');
+const { createSwrMemo } = require('../utils/swrMemo');
+const { buildVideoPage, nextServedIds, fillShortPage } = require('../utils/reelFeedMix');
 
 // ============================================
 // PHASE 2.2: SMART CACHING
@@ -241,98 +243,116 @@ function decodeCursor(cursor) {
     }
 }
 
-// ===================== REDIS-CACHED VIEW TRACKING =====================
+// ===================== WHAT A VIEWER HAS ALREADY WATCHED =====================
+// The feed only ever draws on the last RECENT_REEL_DAYS of videos, so "watched in
+// that window" is everything it needs to avoid repeats.
+const RECENT_REEL_DAYS = 14;
+const SEEN_LIST_MAX = 2000;
+
 /**
- * Get recently viewed reel IDs from Redis cache (or DB if cache miss)
- * Uses Redis SET for O(1) lookups and automatic deduplication
- * @param {string} userId - User ID
- * @param {number} limit - Max number of IDs to return
- * @returns {Array<mongoose.Types.ObjectId>} Array of viewed reel IDs
+ * Reel ids this viewer has watched, most recent first, from the watch records.
+ *
+ * This used to be a Redis set: unordered (so "the 30 most recent" was an arbitrary
+ * 30), gone after 24 hours, and three or more round trips to Mumbai per recorded
+ * view. The watch records are already written for every view, are ordered, and are
+ * one indexed read from here.
+ *
+ * Never throws — a feed with possible repeats beats no feed.
+ * @returns {Promise<string[]>}
  */
-async function getRecentlyViewedIds(userId, limit = 100) {
-    const key = `user:viewed:${userId}`;
-
+async function getSeenReelIds(userId) {
+    if (!userId) return [];
     try {
-        // Try Redis first (fast path)
-        // Note: Redis sets don't have ordering, so we get all and limit in memory
-        const viewedIds = await redis.smembers(key);
-
-        if (viewedIds && viewedIds.length > 0) {
-            // Limit to prevent excluding too many reels
-            const limitedIds = viewedIds.slice(0, Math.min(limit, viewedIds.length));
-            console.log(`✅ Cache hit: ${limitedIds.length} viewed reels for user ${userId.substring(0, 8)} (total: ${viewedIds.length})`);
-            return limitedIds.map(id => {
-                try {
-                    return new mongoose.Types.ObjectId(id);
-                } catch (e) {
-                    console.warn(`⚠️ Invalid ObjectId in cache: ${id}`);
-                    return null;
-                }
-            }).filter(id => id !== null);
-        }
-
-        // Cache miss - warm from DB
-        console.log(`⚠️ Cache miss: Loading viewed reels from DB for user ${userId.substring(0, 8)}...`);
-        const activities = await UserActivity.find({
+        const since = new Date(Date.now() - RECENT_REEL_DAYS * 24 * 60 * 60 * 1000);
+        const rows = await UserActivity.find({
             userId,
+            contentType: 'reel',
             eventType: 'view',
-            contentType: 'reel'
+            timestamp: { $gte: since }
         })
             .sort({ timestamp: -1 })
-            .limit(limit)
-            .select('reelId')
+            .limit(SEEN_LIST_MAX)
+            .select('reelId -_id')
             .lean();
-
-        const ids = activities.map(a => a.reelId.toString());
-
-        // Warm Redis cache for next request (but cap at 500 to prevent bloat)
-        if (ids.length > 0) {
-            // Use sorted set instead of set to maintain order by timestamp
-            const maxCacheSize = 500;
-            const idsToCache = ids.slice(0, maxCacheSize);
-
-            await redis.del(key); // Clear old data
-            await redis.sadd(key, ...idsToCache);
-            await redis.expire(key, 86400); // 24h expiry
-            console.log(`✅ Warmed cache with ${idsToCache.length} viewed reels (limited from ${ids.length})`);
-        }
-
-        return ids.map(id => new mongoose.Types.ObjectId(id));
+        const seen = new Set();
+        for (const row of rows) if (row.reelId) seen.add(String(row.reelId));
+        return [...seen]; // a Set keeps first-insertion order: most recent view first
     } catch (err) {
-        console.error('⚠️ Error in getRecentlyViewedIds:', err.message);
-        // Fallback to empty array on error
+        console.error('⚠️ Could not read watched reels:', err.message);
         return [];
     }
 }
 
-/**
- * Track view in Redis cache (called from analytics endpoint)
- * Keeps Redis cache in sync with view tracking
- * @param {string} userId - User ID
- * @param {string} reelId - Reel ID
- */
-async function trackViewInCache(userId, reelId) {
-    const key = `user:viewed:${userId}`;
+// ===================== RECENT REEL POOL =====================
+// Every playable reel from the last RECENT_REEL_DAYS, newest first, held in memory
+// and shared by all viewers. A few hundred documents: small enough to rank exactly
+// for each request instead of asking the database three times per page.
+const REEL_POOL_MAX = 3000;
+const REEL_POOL_FIELDS = 'reelId videoUrl thumbnailUrl caption likes dislikes viewCount saves completionRate scrapedAt source categories embedding_pca originalKey';
 
-    try {
-        await redis.sadd(key, reelId.toString());
-        await redis.expire(key, 86400); // Reset 24h expiry
-
-        // Keep max 200 items (prune oldest)
-        const count = await redis.scard(key);
-        if (count > 200) {
-            const toRemove = count - 200;
-            const members = await redis.smembers(key);
-            // Remove random oldest items (SPOP would work but might remove recent)
-            for (let i = 0; i < toRemove && i < members.length; i++) {
-                await redis.srem(key, members[i]);
-            }
-        }
-    } catch (err) {
-        console.warn('⚠️ Failed to track view in cache:', err.message);
-        // Non-critical: DB tracking still works
-    }
+async function loadRecentReelPool() {
+    const startedAt = Date.now();
+    const since = new Date(Date.now() - RECENT_REEL_DAYS * 24 * 60 * 60 * 1000);
+    const reels = await Reel.find({ scrapedAt: { $gte: since }, videoUrl: { $exists: true, $ne: null } })
+        .select(REEL_POOL_FIELDS)
+        .sort({ scrapedAt: -1 })
+        .limit(REEL_POOL_MAX)
+        .populate('source', 'name icon favicon')
+        .lean();
+    const withVector = reels.filter(r => Array.isArray(r.embedding_pca) && r.embedding_pca.length === 128).length;
+    console.log(`🎞️ Reel pool loaded: ${reels.length} reels from the last ${RECENT_REEL_DAYS} days, ${withVector} with a taste vector, in ${Date.now() - startedAt}ms`);
+    healRecentReelVectors().catch(err => console.warn('⚠️ Reel vector heal failed:', err.message));
+    return reels;
 }
+
+// A reel is only matchable once it has the 128-D vector. Several writers create reels
+// (the scheduled scrapers, the manual scrape routes, the Studio upload) and for five
+// months none of them wrote it, silently. Rather than trust every writer, finish the
+// job here: any recent reel that has the full vector but not the short one gets it
+// projected, a few at a time, and shows up matched on the next pool reload.
+const REEL_VECTOR_HEAL_ENABLED = process.env.REEL_VECTOR_HEAL !== 'off';
+const REEL_VECTOR_HEAL_EVERY_MS = 10 * 60 * 1000;
+const REEL_VECTOR_HEAL_BATCH = 40;
+let lastReelVectorHealAt = 0;
+
+async function healRecentReelVectors() {
+    if (!REEL_VECTOR_HEAL_ENABLED) return 0;
+    if (Date.now() - lastReelVectorHealAt < REEL_VECTOR_HEAL_EVERY_MS) return 0;
+    lastReelVectorHealAt = Date.now();
+
+    const since = new Date(Date.now() - RECENT_REEL_DAYS * 24 * 60 * 60 * 1000);
+    const missing = await Reel.find({
+        scrapedAt: { $gte: since },
+        'embedding.1535': { $exists: true },
+        'embedding_pca.127': { $exists: false }
+    })
+        .select('embedding')
+        .sort({ scrapedAt: -1 })
+        .limit(REEL_VECTOR_HEAL_BATCH)
+        .lean();
+    if (missing.length === 0) return 0;
+
+    let healed = 0;
+    for (const reel of missing) {
+        const short = await convertToPCAEmbedding(reel.embedding);
+        if (Array.isArray(short) && short.length === 128 && short.every(Number.isFinite)) {
+            await Reel.updateOne({ _id: reel._id }, { $set: { embedding_pca: short } });
+            healed++;
+        }
+    }
+    console.log(`🩹 Reel vectors: ${healed} of ${missing.length} recent reels saved without a 128-D vector now have one`);
+    // More waiting? Don't make them sit out the full interval.
+    if (missing.length === REEL_VECTOR_HEAL_BATCH) lastReelVectorHealAt = 0;
+    return healed;
+}
+
+// Fresh for 2 minutes; after that the stale copy is served while a reload runs.
+const reelPoolMemo = createSwrMemo({
+    load: loadRecentReelPool,
+    ttlMs: 2 * 60 * 1000,
+    maxStaleMs: 60 * 60 * 1000,
+    maxEntries: 1
+});
 
 // ===================== PHASE 4: PRE-COMPUTED TRENDING CACHE =====================
 /**
@@ -633,84 +653,58 @@ async function buildOptimizedFeed({ userId, cursor, limit, strategy }) {
     if (userId && strategy === 'personalized') {
         console.log(`🎯 Attempting personalized feed for user ${userId.substring(0, 8)}`);
 
-        // Get user embedding from CACHE first (not DB every time)
+        // The viewer's taste vector comes straight from their user document. It used to be
+        // read from a Redis copy first, but that copy is ~230 ms away, the document is
+        // ~2 ms away, and getUserPreferences reads the document anyway.
         let userEmbedding = null;
         let userPrefs = null; // Compute once, reuse for both embedding and scoring
 
         try {
-            const cachedEmbedding = await redis.get(`user:emb:${userId}`);
+            const User = require('../models/User');
+            const userDoc = await User.findOne({ supabase_id: userId })
+                .select('embedding_pca embedding')
+                .lean();
 
-            if (cachedEmbedding) {
-                userEmbedding = JSON.parse(cachedEmbedding);
-                console.log(`✅ User embedding cache hit: ${userEmbedding.length}D`);
-                // Still need prefs for source/category scoring — but only the lightweight fields
+            const dbEmbedding =
+                userDoc?.embedding_pca?.length === 128 ? userDoc.embedding_pca :
+                userDoc?.embedding?.length === 1536    ? userDoc.embedding.slice(0, 128) :
+                null;
+
+            if (dbEmbedding) {
+                userEmbedding = dbEmbedding;
                 userPrefs = await getUserPreferences(userId);
             } else {
-                // ⚡ Cache miss: do a fast direct DB lookup for embedding_pca (~10ms)
-                // before falling back to trending — avoids trending-forever for users
-                // whose Redis TTL expired but who already have a DB embedding.
-                console.log(`⚠️ User embedding cache miss — checking DB for pre-computed embedding`);
-                try {
-                    const User = require('../models/User');
-                    const userDoc = await User.findOne({ supabase_id: userId })
-                        .select('embedding_pca embedding')
-                        .lean();
+                // New/cold-start user: no vector yet. Serve trending NOW and work one out
+                // in the background, saved on the user document so the NEXT request is
+                // personalized.
+                console.log(`⚠️ No embedding for user — serving trending once, seeding in background`);
+                setImmediate(async () => {
+                    try {
+                        const freshPrefs = await getUserPreferences(userId);
+                        let seedVector = freshPrefs.averageEmbedding;
 
-                    const dbEmbedding =
-                        userDoc?.embedding_pca?.length === 128 ? userDoc.embedding_pca :
-                        userDoc?.embedding?.length === 1536    ? userDoc.embedding.slice(0, 128) :
-                        null;
+                        // No interactions yet → seed from top trending content
+                        if (!seedVector || seedVector.length === 0) {
+                            console.log(`🌱 Generating seed embedding for new user ${userId.substring(0, 8)}`);
+                            seedVector = await generateSeedEmbedding();
+                        }
 
-                    if (dbEmbedding) {
-                        // Found it in DB — repopulate cache, proceed straight to personalized
-                        const cacheTTL = await getSmartCacheTTL(userId);
-                        redis.set(`user:emb:${userId}`, JSON.stringify(dbEmbedding), 'EX', cacheTTL).catch(() => {});
-                        userEmbedding = dbEmbedding;
-                        userPrefs = await getUserPreferences(userId);
-                        console.log(`✅ DB embedding found and cached: ${dbEmbedding.length}D`);
-                    } else {
-                        // New/cold-start user: no embedding anywhere.
-                        // Serve trending NOW; seed their embedding in background so the
-                        // NEXT request can be personalized (loop breaks after 1 request).
-                        console.log(`⚠️ No embedding for user — serving trending once, seeding in background`);
-                        setImmediate(async () => {
-                            try {
-                                const freshPrefs = await getUserPreferences(userId);
-                                let embeddingToCache = freshPrefs.averageEmbedding;
-
-                                // No interactions yet → seed from top trending content
-                                if (!embeddingToCache || embeddingToCache.length === 0) {
-                                    console.log(`🌱 Generating seed embedding for new user ${userId.substring(0, 8)}`);
-                                    embeddingToCache = await generateSeedEmbedding();
-                                    // Persist seed so next request hits the fast path
-                                    if (embeddingToCache && userDoc) {
-                                        const User2 = require('../models/User');
-                                        await User2.updateOne(
-                                            { supabase_id: userId },
-                                            { $set: { embedding_pca: embeddingToCache } }
-                                        );
-                                        console.log(`✅ Seed embedding saved to user doc`);
-                                    }
-                                }
-
-                                if (embeddingToCache?.length > 0) {
-                                    const cacheTTL = await getSmartCacheTTL(userId);
-                                    await redis.set(`user:emb:${userId}`, JSON.stringify(embeddingToCache), 'EX', cacheTTL);
-                                    console.log(`✅ Background: cached ${embeddingToCache.length}D embedding for user ${userId.substring(0, 8)}`);
-                                }
-                            } catch (bgErr) {
-                                console.warn('⚠️ Background embedding seeding failed:', bgErr.message);
-                            }
-                        });
-                        return await getTrendingFeedOptimized(cursor, limit, strategy);
+                        if (userDoc && Array.isArray(seedVector) && seedVector.length === 128) {
+                            await User.updateOne(
+                                { supabase_id: userId, 'embedding_pca.127': { $exists: false } },
+                                { $set: { embedding_pca: seedVector } }
+                            );
+                            console.log(`✅ Starting taste vector saved to user doc`);
+                        }
+                    } catch (bgErr) {
+                        console.warn('⚠️ Background embedding seeding failed:', bgErr.message);
                     }
-                } catch (dbErr) {
-                    console.error('❌ DB embedding lookup failed:', dbErr.message);
-                    return await getTrendingFeedOptimized(cursor, limit, strategy);
-                }
+                });
+                return await getTrendingFeedOptimized(cursor, limit, strategy);
             }
         } catch (err) {
-            console.error('❌ Error loading user embedding:', err.message, err.stack);
+            console.error('❌ Error loading user embedding:', err.message);
+            return await getTrendingFeedOptimized(cursor, limit, strategy);
         }
 
         if (userEmbedding && userEmbedding.length > 0) {
@@ -839,321 +833,75 @@ function calculateHybridScore(reel, userEmbedding, userPrefs) {
 }
 
 /**
- * Get optimized personalized feed with TikTok-style freshness injection
- * Combines AI personalization + fresh content + discovery for addictive feed
- * 
- * Content Mix for Personalized Users:
- * - 50% AI-personalized (based on user embedding)
+ * Personalized videos feed.
+ *
+ * The page is chosen in-process from the recent reel pool (utils/reelFeedMix.js):
+ * - 50% matched to the viewer's taste vector (exact, over every unseen recent reel)
  * - 30% FRESH content (< 48h regardless of preference match)
- * - 20% DISCOVERY (serendipity for engagement)
+ * - 20% DISCOVERY (random, never in the first five places)
+ * - plus up to ~10% from similar viewers
+ * A share that runs short borrows from the others, so a page is full whenever the
+ * pool can fill it; a viewer who has watched everything gets the oldest-watched again.
  */
 async function getPersonalizedFeedOptimized(userId, userEmbedding, cursor, limit, userPrefs = {}) {
     try {
         const startTime = Date.now();
         const sessionTimestamp = cursor?.timestamp || Date.now();
+        // The cursor carries what this session has already been given; what the viewer
+        // has watched before comes from the watch records on every page.
+        const served = (cursor?.excludedIds || []).map(String);
 
-        // Get excluded IDs from cursor or recent history
-        const exclusionLimit = cursor?.excludedIds ? 100 : 30;
-        const excludedIds = cursor?.excludedIds || await getRecentlyViewedIds(userId, exclusionLimit);
-
-        console.log(`🎯 TikTok-style personalized feed:`, {
-            userIdShort: userId.substring(0, 8),
-            embeddingDim: userEmbedding.length,
-            excludedCount: excludedIds.length,
-            hasCursor: !!cursor
-        });
-
-        // Calculate batch sizes
-        const personalizedLimit = Math.ceil(limit * 0.5);  // 50% personalized
-        const freshLimit = Math.ceil(limit * 0.3);          // 30% fresh
-        const discoveryLimit = limit - personalizedLimit - freshLimit; // ~20%
-
-        const now = new Date();
-        const fortyEightHoursAgo = new Date(now - 48 * 60 * 60 * 1000);
-        const fourteenDaysAgo = new Date(now - 14 * 24 * 60 * 60 * 1000);
-
-        // Convert excludedIds for queries
-        const excludeObjectIds = excludedIds.map(id =>
-            typeof id === 'string' ? new mongoose.Types.ObjectId(id) : id
-        );
-
-        // Dynamic candidate multiplier: more excluded IDs → wider search to compensate
-        const excludedCount = excludeObjectIds.length;
-        const candidateMultiplier = Math.max(10, Math.ceil(excludedCount / 8) + 10);
-        console.log(`🔎 Vector search: ${excludedCount} excluded IDs → ${candidateMultiplier}x candidate multiplier`);
-
-        // Session-level category diversity: penalise over-represented categories
-        const sessionCategoryCounts = cursor?.categoryCounts || {};
-
-        // Collaborative filtering helper: find reels liked/saved by users similar to this user.
-        // Requires a MongoDB Atlas vector-search index named 'user_embedding_index' on User.embedding_pca.
-        const collabLimit = Math.max(1, Math.ceil(limit * 0.1)); // ~10% of page
-        const getCollabReels = async () => {
-            try {
-                const User = require('../models/User');
-                const similarUsers = await User.aggregate([
-                    {
-                        $vectorSearch: {
-                            index: 'user_embedding_index',
-                            queryVector: userEmbedding,
-                            path: 'embedding_pca',
-                            numCandidates: 50,
-                            limit: 8
-                        }
-                    },
-                    { $match: { supabase_id: { $ne: userId } } },
-                    { $project: { liked_reels: { $slice: ['$liked_reels', -20] }, saved_reels: { $slice: ['$saved_reels', -10] } } }
-                ]);
-                if (!similarUsers.length) return [];
-
-                const excludedSet = new Set(excludedIds.map(id => id.toString()));
-                const pooledIds = [...new Set(
-                    similarUsers.flatMap(u => [
-                        ...(u.liked_reels || []),
-                        ...(u.saved_reels || [])
-                    ].map(id => id.toString()))
-                )].filter(id => !excludedSet.has(id));
-
-                if (!pooledIds.length) return [];
-
-                const collabObjectIds = pooledIds.slice(0, collabLimit * 4).map(id => new mongoose.Types.ObjectId(id));
-                return await Reel.aggregate([
-                    { $match: { _id: { $in: collabObjectIds }, videoUrl: { $exists: true, $ne: null } } },
-                    { $lookup: { from: 'sources', localField: 'source', foreignField: '_id', as: 'source', pipeline: [{ $project: { name: 1, icon: 1, favicon: 1 } }] } },
-                    { $unwind: { path: '$source', preserveNullAndEmptyArrays: true } },
-                    { $project: { reelId: 1, videoUrl: 1, thumbnailUrl: 1, caption: 1, likes: 1, dislikes: 1, viewCount: 1, saves: 1, completionRate: 1, scrapedAt: 1, source: 1, categories: 1, embedding_pca: 1, originalKey: 1, _bucket: { $literal: 'collab' } } },
-                    { $limit: collabLimit }
-                ]);
-            } catch (err) {
-                // Graceful fallback: collab is a bonus, not required
-                if (err?.message?.includes('index')) {
-                    console.log('ℹ️ User vector-search index not configured — skipping collab bucket (create "user_embedding_index" on User.embedding_pca to enable)');
-                }
-                return [];
-            }
-        };
-
-        // Run all queries in parallel
-        const [personalizedReels, freshReels, discoveryReels, collabReels] = await Promise.all([
-            // 1. AI-PERSONALIZED: Vector search based on user embedding
-            Reel.aggregate([
-                {
-                    $vectorSearch: {
-                        index: 'default',
-                        queryVector: userEmbedding,
-                        path: 'embedding_pca',
-                        numCandidates: personalizedLimit * candidateMultiplier,
-                        limit: personalizedLimit * 5
-                    }
-                },
-                {
-                    $addFields: {
-                        searchScore: { $meta: 'vectorSearchScore' }
-                    }
-                },
-                {
-                    $match: {
-                        _id: { $nin: excludeObjectIds },
-                        videoUrl: { $exists: true, $ne: null },
-                        scrapedAt: { $gte: fourteenDaysAgo }
-                    }
-                },
-                {
-                    $lookup: {
-                        from: 'sources',
-                        localField: 'source',
-                        foreignField: '_id',
-                        as: 'source',
-                        pipeline: [{ $project: { name: 1, icon: 1, favicon: 1 } }]
-                    }
-                },
-                { $unwind: { path: '$source', preserveNullAndEmptyArrays: true } },
-                { $project: { reelId: 1, videoUrl: 1, thumbnailUrl: 1, caption: 1, likes: 1, dislikes: 1, viewCount: 1, saves: 1, completionRate: 1, scrapedAt: 1, source: 1, categories: 1, embedding_pca: 1, searchScore: 1, originalKey: 1, _bucket: { $literal: 'personalized' } } }
-            ]),
-
-            // 2. FRESH: Newest content regardless of preference (for variety)
-            Reel.aggregate([
-                {
-                    $match: {
-                        _id: { $nin: excludeObjectIds },
-                        videoUrl: { $exists: true, $ne: null },
-                        scrapedAt: { $gte: fortyEightHoursAgo }
-                    }
-                },
-                {
-                    $addFields: {
-                        freshnessScore: {
-                            $add: [
-                                { $multiply: [{ $rand: {} }, 0.3] },
-                                0.7
-                            ]
-                        }
-                    }
-                },
-                { $sort: { scrapedAt: -1, freshnessScore: -1 } },
-                { $limit: freshLimit * 3 },
-                {
-                    $lookup: {
-                        from: 'sources',
-                        localField: 'source',
-                        foreignField: '_id',
-                        as: 'source',
-                        pipeline: [{ $project: { name: 1, icon: 1, favicon: 1 } }]
-                    }
-                },
-                { $unwind: { path: '$source', preserveNullAndEmptyArrays: true } },
-                { $project: { reelId: 1, videoUrl: 1, thumbnailUrl: 1, caption: 1, likes: 1, dislikes: 1, viewCount: 1, saves: 1, completionRate: 1, scrapedAt: 1, source: 1, originalKey: 1, _bucket: { $literal: 'fresh' } } }
-            ]),
-
-            // 3. DISCOVERY: Random for serendipity
-            Reel.aggregate([
-                {
-                    $match: {
-                        _id: { $nin: excludeObjectIds },
-                        videoUrl: { $exists: true, $ne: null },
-                        scrapedAt: { $gte: fourteenDaysAgo }
-                    }
-                },
-                { $sample: { size: discoveryLimit * 3 } },
-                {
-                    $lookup: {
-                        from: 'sources',
-                        localField: 'source',
-                        foreignField: '_id',
-                        as: 'source',
-                        pipeline: [{ $project: { name: 1, icon: 1, favicon: 1 } }]
-                    }
-                },
-                { $unwind: { path: '$source', preserveNullAndEmptyArrays: true } },
-                { $project: { reelId: 1, videoUrl: 1, thumbnailUrl: 1, caption: 1, likes: 1, dislikes: 1, viewCount: 1, saves: 1, completionRate: 1, scrapedAt: 1, source: 1, originalKey: 1, _bucket: { $literal: 'discovery' } } }
-            ]),
-
-            // 4. COLLABORATIVE: Reels liked/saved by users with similar tastes
-            getCollabReels()
+        const [poolResult, seen] = await Promise.all([
+            reelPoolMemo.get('recent'),
+            getSeenReelIds(userId)
         ]);
+        const pool = poolResult.value;
 
-        const totalFetched = personalizedReels.length + freshReels.length + discoveryReels.length + collabReels.length;
-        console.log(`📊 Personalized buckets: ai=${personalizedReels.length}, fresh=${freshReels.length}, discovery=${discoveryReels.length}, collab=${collabReels.length}, total=${totalFetched}`);
+        const collabLimit = Math.max(1, Math.ceil(limit * 0.1)); // ~10% of page
+        const collabReels = await getCollabReels(userId, userEmbedding, new Set([...served, ...seen]), collabLimit);
 
-        // Filter out disliked sources/categories from personalized results
-        let filteredPersonalized = personalizedReels;
-        if (userPrefs.negativeSourcePreferences?.length > 0 || userPrefs.negativeCategoryPreferences?.length > 0) {
-            filteredPersonalized = personalizedReels.filter(reel => {
-                if (userPrefs.negativeSourcePreferences?.includes(reel.source?.name)) return false;
-                if (reel.categories && userPrefs.negativeCategoryPreferences?.some(cat => reel.categories.includes(cat))) return false;
-                return true;
+        const page = buildVideoPage({
+            pool,
+            userVector: userEmbedding,
+            seen,
+            served,
+            limit,
+            score: (reel) => calculateHybridScore(reel, userEmbedding, userPrefs).hybridScore,
+            collab: collabReels,
+            mutedSources: userPrefs.negativeSourcePreferences || [],
+            mutedCategories: userPrefs.negativeCategoryPreferences || [],
+            categoryCounts: cursor?.categoryCounts || {}
+        });
+        const reels = page.reels;
+
+        // Track category counts across the session for diversity enforcement
+        const updatedCategoryCounts = { ...(cursor?.categoryCounts || {}) };
+        reels.forEach(r => {
+            (r.categories || []).forEach(cat => {
+                updatedCategoryCounts[cat] = (updatedCategoryCounts[cat] || 0) + 1;
             });
-        }
-
-        // Apply hybrid scoring to personalized reels
-        const scoredPersonalized = filteredPersonalized.map(reel => {
-            const scoring = calculateHybridScore(reel, userEmbedding, userPrefs);
-
-            // Session-level category diversity penalty: reduce score for over-represented categories
-            let diversityPenalty = 1.0;
-            if (reel.categories?.length > 0) {
-                const maxCategoryCount = Math.max(...reel.categories.map(cat => sessionCategoryCounts[cat] || 0));
-                diversityPenalty = Math.max(0.3, 1 - maxCategoryCount * 0.12); // -12% per repeat, floor at 30%
-            }
-
-            return { ...reel, ...scoring, hybridScore: scoring.hybridScore * diversityPenalty };
-        }).sort((a, b) => b.hybridScore - a.hybridScore);
-
-        // ADAPTIVE source diversity - loosen limits for small catalogs
-        const applySourceDiversity = (reels, maxPerBucket) => {
-            const maxPerSource = totalFetched < 20 ? 999 : // Unlimited for tiny catalogs
-                totalFetched < 50 ? 10 :  // Generous for small catalogs
-                    totalFetched < 100 ? 5 :  // Moderate for medium
-                        3;                        // Strict for large
-            const sourceCounts = {};
-            return reels.filter(reel => {
-                const sourceName = reel.source?.name || 'unknown';
-                const count = sourceCounts[sourceName] || 0;
-                if (count >= maxPerSource) return false;
-                sourceCounts[sourceName] = count + 1;
-                return true;
-            }).slice(0, maxPerBucket);
-        };
-
-        // Skip diversity filtering entirely for small catalogs
-        const diversePersonalized = totalFetched < 30 ? scoredPersonalized.slice(0, personalizedLimit) : applySourceDiversity(scoredPersonalized, personalizedLimit);
-        const diverseFresh = totalFetched < 30 ? freshReels.slice(0, freshLimit) : applySourceDiversity(freshReels, freshLimit);
-        const diverseDiscovery = totalFetched < 30 ? discoveryReels.slice(0, discoveryLimit) : applySourceDiversity(discoveryReels, discoveryLimit);
-        // Collab items: always use as-is (already small batch, no diversity filter needed)
-
-        // Interleave for TikTok-style mixing (personalized, fresh, personalized, discovery, collab@every5th, ...)
-        const combined = [];
-        const maxLen = Math.max(diversePersonalized.length, diverseFresh.length, diverseDiscovery.length);
-        let collabIdx = 0;
-
-        for (let i = 0; i < maxLen && combined.length < limit; i++) {
-            if (diversePersonalized[i * 2]) combined.push(diversePersonalized[i * 2]);
-            if (diverseFresh[i]) combined.push(diverseFresh[i]);
-            if (diversePersonalized[i * 2 + 1]) combined.push(diversePersonalized[i * 2 + 1]);
-            if (diverseDiscovery[i]) combined.push(diverseDiscovery[i]);
-            // Insert 1 collab item every 5 positions (approximately 10% of feed)
-            if (i % 5 === 4 && collabReels[collabIdx]) combined.push(collabReels[collabIdx++]);
-        }
-
-        // Deduplicate
-        const seen = new Set();
-        const deduped = combined.filter(reel => {
-            const id = reel._id.toString();
-            if (seen.has(id)) return false;
-            seen.add(id);
-            return true;
         });
 
-        // Position-aware quality gate: first 5 slots must not be discovery content.
-        // Bad first impression kills retention; discovery is fine from position 6+.
-        const nonDiscovery = deduped.filter(r => r._bucket !== 'discovery');
-        const discoveryItems = deduped.filter(r => r._bucket === 'discovery');
-        const positionGuaranteedFeed = [...nonDiscovery, ...discoveryItems];
-
-        // Light shuffle
-        const results = addVarietyShuffleToReels(positionGuaranteedFeed.slice(0, limit), limit);
-
-        // Clean up results
-        const cleanResults = results.map(({ embedding_pca, searchScore, embeddingScore, sourceScore, categoryScore, breakdown, velocityScore, ...reel }) => reel);
-
-        // Track all fetched IDs
-        const allFetchedIds = [
-            ...personalizedReels.map(r => r._id),
-            ...freshReels.map(r => r._id),
-            ...discoveryReels.map(r => r._id),
-            ...collabReels.map(r => r._id)
-        ];
-
-        // FIXED: Check actual DB count for hasMore calculation
-        const totalReelsInDb = await Reel.countDocuments({
-            videoUrl: { $exists: true, $ne: null }
-        });
-        const totalExcluded = new Set([...excludedIds.map(id => id.toString()), ...allFetchedIds.map(id => id.toString())]).size;
-        const hasMore = totalReelsInDb > totalExcluded;
-
-        // Track category counts across session for diversity enforcement
-        const updatedCategoryCounts = { ...sessionCategoryCounts };
-        cleanResults.forEach(r => {
-            if (r.categories) {
-                r.categories.forEach(cat => {
-                    updatedCategoryCounts[cat] = (updatedCategoryCounts[cat] || 0) + 1;
-                });
-            }
-        });
-
+        // Only what was actually returned counts as served.
         const nextCursor = encodeCursor({
-            lastId: cleanResults.length > 0 ? cleanResults[cleanResults.length - 1]._id : null,
-            // Cap at 150 for better $nin MongoDB performance (was 300)
-            excludedIds: [...new Set([...excludedIds.map(id => id.toString()), ...allFetchedIds.map(id => id.toString())])].slice(-150),
+            lastId: reels.length > 0 ? reels[reels.length - 1]._id : null,
+            excludedIds: nextServedIds(served, reels),
             timestamp: sessionTimestamp,
             categoryCounts: updatedCategoryCounts
         });
+        const hasMore = page.remaining > 0;
 
-        const bucketStats = { personalized: diversePersonalized.length, fresh: diverseFresh.length, discovery: diverseDiscovery.length };
-        console.log(`✅ Personalized feed: ${cleanResults.length} reels in ${Date.now() - startTime}ms | buckets: ${JSON.stringify(bucketStats)} | dbTotal: ${totalReelsInDb} | excluded: ${totalExcluded} | hasMore: ${hasMore}`);
+        const bucketStats = {
+            personalized: page.stats.matched,
+            fresh: page.stats.fresh,
+            discovery: page.stats.discovery,
+            collab: page.stats.collab,
+            rewatch: page.stats.rewatch
+        };
+        console.log(`✅ Personalized feed: ${reels.length} reels in ${Date.now() - startTime}ms | buckets: ${JSON.stringify(bucketStats)} | pool: ${page.stats.pool} (${poolResult.state}) | unseen: ${page.stats.candidates} | seen: ${seen.length} | served: ${served.length} | hasMore: ${hasMore}`);
 
         return {
-            reels: cleanResults,
+            reels,
             cursor: nextCursor,
             hasMore,
             strategy: 'tiktok-personalized',
@@ -1163,6 +911,57 @@ async function getPersonalizedFeedOptimized(userId, userEmbedding, cursor, limit
         console.error('❌ Personalized feed error:', err.message);
         // Fallback to trending on error
         return await getTrendingFeedOptimized(cursor, limit, 'trending');
+    }
+}
+
+/**
+ * Collaborative filtering: reels liked or saved by viewers with similar tastes.
+ * Requires the Atlas vector-search index 'user_embedding_index' on User.embedding_pca.
+ * A bonus share of the page — any failure returns nothing.
+ */
+async function getCollabReels(userId, userEmbedding, excludedSet, collabLimit) {
+    try {
+        const User = require('../models/User');
+        const similarUsers = await User.aggregate([
+            {
+                $vectorSearch: {
+                    index: 'user_embedding_index',
+                    queryVector: userEmbedding,
+                    path: 'embedding_pca',
+                    numCandidates: 50,
+                    limit: 8
+                }
+            },
+            { $match: { supabase_id: { $ne: userId } } },
+            { $project: { liked_reels: { $slice: ['$liked_reels', -20] }, saved_reels: { $slice: ['$saved_reels', -10] } } }
+        ]);
+        if (!similarUsers.length) return [];
+
+        const pooledIds = [...new Set(
+            similarUsers.flatMap(u => [
+                ...(u.liked_reels || []),
+                ...(u.saved_reels || [])
+            ].map(id => id.toString()))
+        )].filter(id => !excludedSet.has(id));
+
+        if (!pooledIds.length) return [];
+
+        // Recent ones only, like the rest of the page: similar viewers' likes go back
+        // more than a year, and a year-old news clip is not a recommendation.
+        const since = new Date(Date.now() - RECENT_REEL_DAYS * 24 * 60 * 60 * 1000);
+        const collabObjectIds = pooledIds.map(id => new mongoose.Types.ObjectId(id));
+        return await Reel.aggregate([
+            { $match: { _id: { $in: collabObjectIds }, videoUrl: { $exists: true, $ne: null }, scrapedAt: { $gte: since } } },
+            { $lookup: { from: 'sources', localField: 'source', foreignField: '_id', as: 'source', pipeline: [{ $project: { name: 1, icon: 1, favicon: 1 } }] } },
+            { $unwind: { path: '$source', preserveNullAndEmptyArrays: true } },
+            { $project: { reelId: 1, videoUrl: 1, thumbnailUrl: 1, caption: 1, likes: 1, dislikes: 1, viewCount: 1, saves: 1, completionRate: 1, scrapedAt: 1, source: 1, categories: 1, originalKey: 1 } },
+            { $limit: collabLimit }
+        ]);
+    } catch (err) {
+        if (err?.message?.includes('index')) {
+            console.log('ℹ️ User vector-search index not configured — skipping collab bucket (create "user_embedding_index" on User.embedding_pca to enable)');
+        }
+        return [];
     }
 }
 
@@ -1427,30 +1226,27 @@ async function getTrendingFeedOptimized(cursor, limit, strategy) {
             return true;
         });
 
+        // A share that came back short is made up from candidates the other shares
+        // fetched but did not use, so the page is full whenever there is enough to fill it.
+        const leftovers = [...freshReels, ...trendingReels, ...discoveryReels, ...evergreenReels];
+        const fullPage = fillShortPage(deduped, leftovers, limit);
+
         // Light shuffle to avoid predictable patterns (but maintain general freshness order)
-        const results = addVarietyShuffleToReels(deduped.slice(0, limit), limit);
+        const results = addVarietyShuffleToReels(fullPage, limit);
 
-        // Track ALL fetched IDs for exclusion in next request
-        const allFetchedIds = [
-            ...freshReels.map(r => r._id),
-            ...trendingReels.map(r => r._id),
-            ...discoveryReels.map(r => r._id),
-            ...evergreenReels.map(r => r._id)
-        ];
+        // Only what was actually returned is barred from later pages. (Every fetched
+        // candidate used to be barred, shown or not, which burned through the fresh
+        // videos about three times faster than the viewer saw them.)
+        const servedIds = nextServedIds(excludedIds, results);
 
-        // Always generate cursor for pagination
-        // FIXED: hasMore should check if we got ANY results and there might be more in DB
-        // Count total reels in DB to determine if there's more to fetch
-        const totalReelsInDb = await Reel.countDocuments({
-            videoUrl: { $exists: true, $ne: null }
-        });
-        const totalExcluded = new Set([...excludedIds.map(id => id.toString()), ...allFetchedIds.map(id => id.toString())]).size;
-        const hasMore = totalReelsInDb > totalExcluded; // True if there are videos we haven't shown yet
+        // The metadata count is instant; an exact count filtered on videoUrl scanned the
+        // whole collection on every page.
+        const totalReelsInDb = await Reel.estimatedDocumentCount();
+        const hasMore = totalReelsInDb > servedIds.length;
 
         const nextCursor = encodeCursor({
             lastId: results.length > 0 ? results[results.length - 1]._id : null,
-            // Cap at 150 for better MongoDB $nin performance (was 300)
-            excludedIds: [...new Set([...excludedIds.map(id => id.toString()), ...allFetchedIds.map(id => id.toString())])].slice(-150),
+            excludedIds: servedIds,
             timestamp: sessionTimestamp
         });
 
@@ -3072,9 +2868,7 @@ router.post('/analytics/videos', async (req, res) => {
                         duration: Math.round(watchDuration / 1000), // Convert ms to seconds
                         timestamp: new Date(analytics.startTime || Date.now())
                     }).catch(err => console.warn('Failed to create view activity:', err.message));
-
-                    // Also track in Redis cache for fast lookups
-                    await trackViewInCache(effectiveUserId, videoId);
+                    // This record is what the feed reads to avoid showing the reel again.
                 }
 
                 // Track interactions as separate activities
