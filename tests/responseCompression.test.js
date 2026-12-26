@@ -7,7 +7,7 @@
 const http = require('http');
 const zlib = require('zlib');
 const express = require('express');
-const { responseCompression } = require('../middleware/responseCompression');
+const { responseCompression, withoutBrotli } = require('../middleware/responseCompression');
 
 let passed = 0;
 let failed = 0;
@@ -86,11 +86,21 @@ const server = app.listen(0, '127.0.0.1', async () => {
       assert(/accept-encoding/i.test(r.headers.vary || ''), '…with Vary: Accept-Encoding so caches keep the variants apart');
     }
     {
+      // The header the Android app sets itself; React Native then decodes
+      // gzip but not brotli, so brotli here means an unreadable response.
       const r = await request(port, '/feed', { 'Accept-Encoding': 'gzip, deflate, br' });
+      assert(r.headers['content-encoding'] === 'gzip', 'gzip, not brotli, when the client offers "gzip, deflate, br" (the app on Android)');
+      assert(zlib.gunzipSync(r.body).toString() === feedJson, '…and it decodes to the exact original body');
+    }
+    for (const offered of ['br', 'br;q=1.0, gzip;q=0.5', 'BR, gzip', '*', 'br, *', 'gzip, deflate, br, zstd']) {
+      const r = await request(port, '/feed', { 'Accept-Encoding': offered });
       const enc = r.headers['content-encoding'];
-      const decoded = enc === 'br' ? zlib.brotliDecompressSync(r.body) : zlib.gunzipSync(r.body);
-      assert(enc === 'br' || enc === 'gzip', `a supported encoding when the client offers several (iOS) — got ${enc}`);
-      assert(decoded.toString() === feedJson, '…and it decodes to the exact original body');
+      const body = enc === 'gzip' ? zlib.gunzipSync(r.body).toString() : r.body.toString();
+      assert(enc !== 'br' && (enc === 'gzip' || enc === undefined) && body === feedJson, `never brotli for "${offered}" (sent ${enc || 'plain'})`);
+    }
+    {
+      const r = await request(port, '/feed', { 'Accept-Encoding': 'br' });
+      assert(!r.headers['content-encoding'], 'a brotli-only client gets the plain body');
     }
     {
       const r = await request(port, '/feed');
@@ -99,6 +109,18 @@ const server = app.listen(0, '127.0.0.1', async () => {
     {
       const r = await request(port, '/feed', { 'Accept-Encoding': 'identity' });
       assert(!r.headers['content-encoding'] && r.body.toString() === feedJson, 'plain body when the client asks for identity');
+    }
+
+    console.log('withoutBrotli');
+    {
+      assert(withoutBrotli('gzip, deflate, br') === 'gzip, deflate', 'drops br from a list');
+      assert(withoutBrotli('br') === '', 'br alone leaves nothing');
+      assert(withoutBrotli('gzip;q=0.8, br;q=1') === 'gzip;q=0.8', 'keeps the other entries and their weights');
+      assert(withoutBrotli('*') === 'gzip', 'a wildcard becomes gzip');
+      assert(withoutBrotli('gzip;q=0.5, *') === 'gzip;q=0.5', 'a wildcard next to gzip adds nothing');
+      assert(withoutBrotli('*;q=0') === '', 'a refused wildcard stays refused');
+      assert(withoutBrotli('identity') === 'identity' && withoutBrotli('gzip') === 'gzip', 'values without br are unchanged');
+      assert(withoutBrotli(undefined) === undefined, 'a missing header stays missing');
     }
 
     console.log('conditional requests');
