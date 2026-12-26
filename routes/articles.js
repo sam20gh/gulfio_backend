@@ -1881,11 +1881,21 @@ async function warmRecentArticlesCache() {
 // Warm cache on startup (after 30 seconds to let DB connect)
 setTimeout(warmArticleCountCache, 30000);
 // Routes are only loaded once Mongo is connected (server-working.js), so the
-// recent lists can load right away, while the instance still has startup CPU.
-setImmediate(warmRecentArticlesCache);
-// Same for the category stats: without this the first feed request on a new
-// instance waited about a second for them.
-setImmediate(warmCategoryStats);
+// recent lists and the category stats can load right away. Without the stats
+// the first feed request on a new instance waited about a second for them.
+//
+// One shared run: it starts as soon as this module has loaded, and startup
+// (server-working.js) awaits the same promise before opening the port, so
+// the work is finished while the instance still has its startup CPU.
+// Neither warm-up rejects; each logs its own failures.
+let feedWarmUp = null;
+function warmFeedCaches() {
+  if (!feedWarmUp) {
+    feedWarmUp = Promise.all([warmRecentArticlesCache(), warmCategoryStats()]).then(() => undefined);
+  }
+  return feedWarmUp;
+}
+setImmediate(warmFeedCaches);
 
 // Refresh cache every 15 minutes
 setInterval(warmArticleCountCache, COUNT_CACHE_TTL * 1000);
@@ -5822,5 +5832,8 @@ articleRouter.post('/find-replace/execute', requireAdmin, async (req, res) => {
 // ============================================================================
 // Phase 3.3: Breaking News Routes
 // ============================================================================
+
+// For startup only (see utils/startupPrep.js); the router is still the export.
+articleRouter.warmFeedCaches = warmFeedCaches;
 
 module.exports = articleRouter;

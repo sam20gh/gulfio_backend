@@ -6,6 +6,7 @@ const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const { responseCompression } = require('./middleware/responseCompression');
+const { prepareBeforeListening } = require('./utils/startupPrep');
 
 const app = express();
 
@@ -167,6 +168,17 @@ let server = null;
 async function start() {
     // Never rejects: on a Mongo failure it still loads routes (degraded).
     await initializeApp();
+
+    // Still in the startup phase (full CPU): finish the Redis connection and
+    // the feed warm-ups now, or they freeze until the first request arrives
+    // and that request waits for them. Capped, never rejects.
+    await prepareBeforeListening({
+        redisReady: (ms) => require('./utils/redis').whenReady(ms),
+        warm: () => {
+            const articles = require('./routes/articles');
+            return typeof articles.warmFeedCaches === 'function' ? articles.warmFeedCaches() : null;
+        },
+    });
 
     server = app.listen(PORT, HOST, () => {
         console.log(`✅ Server running on ${HOST}:${PORT}`);

@@ -1,4 +1,5 @@
 const Redis = require('ioredis');
+const { waitForReady } = require('./startupPrep');
 
 let redis = null;
 
@@ -149,5 +150,9 @@ module.exports = {
             return [];
         }
     },
-    isConnected: () => redis && redis.status === 'ready'
+    isConnected: () => redis && redis.status === 'ready',
+    // Resolves true once the connection is ready, false after timeoutMs (or
+    // when Redis is not configured). Never rejects. Used at startup so the
+    // port only opens once Redis is usable — see utils/startupPrep.js.
+    whenReady: (timeoutMs) => waitForReady(redis, timeoutMs)
 };
