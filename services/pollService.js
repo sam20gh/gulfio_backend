@@ -150,6 +150,7 @@ const FILLER_PATTERNS = [
     '^too (early|soon)',
     '^hard to say',
     '^unknown$',
+    '^wait and see',
     // Persian
     'نمی[\\s\\u200c]?دانم',
     'نامشخص',
@@ -157,6 +158,9 @@ const FILLER_PATTERNS = [
     'معلوم نیست',
     'مشخص نیست',
     'بستگی',
+    'بسته به',
+    'باید منتظر',
+    'باید دید',
     'نظری ندارم',
     'نظر خاصی ندارم',
     'هنوز زود',
@@ -176,6 +180,17 @@ const FILLER_PATTERNS = [
     'من المبكر',
 ];
 const FILLER_OPTION = new RegExp(FILLER_PATTERNS.join('|'), 'i');
+
+// Stand-in answers ("Team A", "تیم الف", "الخيار 1"): the story did not give the
+// LLM the real names, so the question cannot be answered and the poll is dropped.
+const PLACEHOLDER_OPTION = new RegExp(
+    [
+        '^(team|option|choice|player|club|candidate|answer)\\s*[a-d1-4]$',
+        '^(تیم|گزینه|بازیکن|باشگاه|نامزد|پاسخ)[\\s\\u200c]*(الف|ب|ج|د|[1-4۱-۴])$',
+        '^(ال)?(فريق|خيار|لاعب|نادي|مرشح)\\s*(أ|ا|ب|ج|د|[1-4١-٤])$',
+    ].join('|'),
+    'i'
+);
 
 const ARABIC_SCRIPT = /[\u0600-\u06FF]/;
 const SCRIPT_LANGUAGES = new Set(['arabic', 'farsi', 'urdu']);
@@ -216,6 +231,7 @@ function parsePollContent(content, language = 'english') {
         seen.add(key);
         return true;
     });
+    if (labels.some((label) => PLACEHOLDER_OPTION.test(label))) return { skip: true, reason: 'placeholder answers' };
     if (real.length < 2) return { skip: true, reason: 'fewer than two real answers' };
     if (question.length > MAX_QUESTION_CHARS) return { skip: true, reason: 'question too long' };
 

@@ -326,6 +326,17 @@ function makeWorld({ existing = [], fail = () => false, hold = false, lookupFail
     assert(parsePollContent(json('Q', ['Same', 'same', 'SAME'])).skip === true, 'a poll whose answers are all the same is dropped');
     assert(labels(parsePollContent(json('Which matters more?', ['Other teams', 'Unknown players', 'Maybe next year']))) === 'a:Other teams,b:Unknown players,c:Maybe next year', 'real answers that merely contain a filler word are kept');
 
+    const hedged = parsePollContent(json('انتقال سردار را چطور می‌بینید؟', ['حرکت خوبی است', 'به نفع استقلال است', 'باید منتظر ماند', 'بسته به نوع قرارداد']), 'farsi');
+    assert(labels(hedged) === 'a:حرکت خوبی است,b:به نفع استقلال است', 'Persian "depends on" and "wait and see" answers are removed');
+
+    // Stand-in answers mean the LLM had no real names: the whole poll is dropped.
+    const standIn = (raw, language) => { const r = parsePollContent(raw, language); return r.skip === true && r.reason === 'placeholder answers'; };
+    assert(standIn(json('کدام تیم به لیگ برتر صعود می‌کند؟', ['تیم الف', 'تیم ب', 'تیم ج']), 'farsi'), 'a Persian poll with stand-in answers is dropped');
+    assert(standIn(json('Who wins the final?', ['Team A', 'Team B'])), 'an English poll with stand-in answers is dropped');
+    assert(standIn(json('من يفوز؟', ['الفريق أ', 'الفريق ب', 'الهلال']), 'arabic'), 'an Arabic poll with any stand-in answer is dropped');
+    assert(labels(parsePollContent(json('کدام را می‌خواهید؟', ['تیم ملی', 'تیم باشگاهی', 'بازیکن جوان ایرانی']), 'farsi')) === 'a:تیم ملی,b:تیم باشگاهی,c:بازیکن جوان ایرانی', 'real answers that start with "team" or "player" are kept');
+    assert(labels(parsePollContent(json('Which?', ['Team America', 'Option 12 seats']))) === 'a:Team America,b:Option 12 seats', 'English answers that merely start with a stand-in word are kept');
+
     // The LLM may decline, and its poll must be in the article's language.
     const declined = parsePollContent('{"skip":true}', 'farsi');
     assert(declined.skip === true && declined.reason === 'no natural question', 'the LLM can decline to write a poll');
