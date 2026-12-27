@@ -9,6 +9,7 @@ const Badge = require('../models/Badge');
 const UserBadge = require('../models/UserBadge');
 const { POINTS, LEVELS, STREAK, ANTI_ABUSE } = require('../utils/pointsConfig');
 const redis = require('../utils/redis');
+const { userRef } = require('../utils/logSafe');
 
 class PointsService {
 
@@ -31,7 +32,7 @@ class PointsService {
         // Anti-abuse check
         const canAward = await this.checkAntiAbuse(userId, actionKey);
         if (!canAward) {
-            console.log(`🚫 Points blocked for ${userId}: rate limit on ${action}`);
+            console.log(`🚫 Points blocked for ${userRef(userId)}: rate limit on ${action}`);
             return null;
         }
 
@@ -40,7 +41,7 @@ class PointsService {
             let userPoints = await UserPoints.findOne({ userId });
             if (!userPoints) {
                 userPoints = await UserPoints.create({ userId });
-                console.log(`✅ Created new UserPoints for ${userId}`);
+                console.log(`✅ Created new UserPoints for ${userRef(userId)}`);
             }
 
             // Calculate final points (with potential streak bonus)
@@ -77,7 +78,7 @@ class PointsService {
                 metadata
             });
 
-            console.log(`🎮 Awarded ${finalPoints} points to ${userId} for ${action}`);
+            console.log(`🎮 Awarded ${finalPoints} points to ${userRef(userId)} for ${action}`);
 
             // Check for new badges (async, don't await to keep response fast)
             this.checkAndAwardBadges(userId, userPoints).catch(err =>
@@ -149,10 +150,10 @@ class PointsService {
                     userPoints.streak.longest,
                     userPoints.streak.current
                 );
-                console.log(`🔥 Streak increased to ${userPoints.streak.current} for ${userId}`);
+                console.log(`🔥 Streak increased to ${userPoints.streak.current} for ${userRef(userId)}`);
             } else {
                 // Streak broken - reset to 1
-                console.log(`💔 Streak broken for ${userId} (${Math.round(hoursDiff)}h gap)`);
+                console.log(`💔 Streak broken for ${userRef(userId)} (${Math.round(hoursDiff)}h gap)`);
                 userPoints.streak.current = 1;
             }
 
@@ -322,7 +323,7 @@ class PointsService {
                         badgeId: badge._id
                     });
 
-                    console.log(`🏆 Badge earned: ${badge.name} for user ${userId}`);
+                    console.log(`🏆 Badge earned: ${badge.name} for user ${userRef(userId)}`);
 
                     // Award bonus points for earning badge (if any)
                     if (badge.pointsAwarded > 0) {

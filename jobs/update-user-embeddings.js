@@ -31,6 +31,7 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const { updateUserProfileEmbedding } = require('../utils/userEmbedding');
+const { userRef } = require('../utils/logSafe');
 
 /**
  * Update embeddings for active users
@@ -103,7 +104,7 @@ async function updateActiveUserEmbeddings() {
                         }
 
                         failed++;
-                        console.error(`❌ Failed to update user ${userId.substring(0, 8)}:`, error.message);
+                        console.error(`❌ Failed to update user ${userRef(userId)}:`, error.message);
                         return { userId: userId.substring(0, 8), status: 'failed', error: error.message };
                     }
                 })

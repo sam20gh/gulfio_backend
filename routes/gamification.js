@@ -4,6 +4,7 @@
  */
 
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const auth = require('../middleware/auth');
 const ensureMongoUser = require('../middleware/ensureMongoUser');
@@ -29,12 +30,12 @@ router.get('/profile', auth, async (req, res) => {
         if (redis.isConnected && redis.isConnected()) {
             const cached = await redis.get(cacheKey);
             if (cached) {
-                console.log(`⚡ Gamification profile cache HIT for ${userId}`);
+                console.log(`⚡ Gamification profile cache HIT for ${userRef(userId)}`);
                 return res.json(JSON.parse(cached));
             }
         }
 
-        console.log(`🔍 Gamification profile cache MISS for ${userId}`);
+        console.log(`🔍 Gamification profile cache MISS for ${userRef(userId)}`);
 
         const profile = await PointsService.getProfile(userId);
 
@@ -294,7 +295,7 @@ router.post('/badges/display', auth, async (req, res) => {
                 { isDisplayed: true }
             );
 
-            console.log(`✅ Updated ${result.modifiedCount} displayed badges for ${userId}`);
+            console.log(`✅ Updated ${result.modifiedCount} displayed badges for ${userRef(userId)}`);
         }
 
         // Invalidate cache
@@ -498,7 +499,7 @@ router.post('/apply-referral', auth, async (req, res) => {
             description: 'New user signed up with your referral code'
         });
 
-        console.log(`✅ Referral applied: ${userId} referred by ${referrer.supabase_id}`);
+        console.log(`✅ Referral applied: ${userRef(userId)} referred by ${userRef(referrer.supabase_id)}`);
 
         res.json({
             success: true,
@@ -547,7 +548,7 @@ router.post('/activate-referral', auth, async (req, res) => {
             description: 'Your referral became an active reader!'
         });
 
-        console.log(`✅ Referral activated: ${userId} (referred by ${user.referredBy})`);
+        console.log(`✅ Referral activated: ${userRef(userId)} (referred by ${userRef(user.referredBy)})`);
 
         res.json({
             activated: true,

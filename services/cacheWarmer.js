@@ -2,6 +2,7 @@ const User = require('../models/User');
 const Article = require('../models/Article');
 const Source = require('../models/Source');
 const redis = require('../utils/redis');
+const { userRef } = require('../utils/logSafe');
 
 class CacheWarmer {
     constructor() {
@@ -17,7 +18,7 @@ class CacheWarmer {
      */
     markUserActive(userId) {
         this.activeUsers.add(userId);
-        console.log(`📊 Cache Warmer: User ${userId} marked as active. Total active users: ${this.activeUsers.size}`);
+        console.log(`📊 Cache Warmer: User ${userRef(userId)} marked as active. Total active users: ${this.activeUsers.size}`);
     }
 
     /**
@@ -79,7 +80,7 @@ class CacheWarmer {
     async warmUserCache(userId) {
         // Prevent duplicate warming
         if (this.warmingInProgress.get(userId)) {
-            console.log(`⏭️ Cache Warmer: Skipping ${userId}, already warming`);
+            console.log(`⏭️ Cache Warmer: Skipping ${userRef(userId)}, already warming`);
             return;
         }
 
@@ -87,7 +88,7 @@ class CacheWarmer {
         const lastWarm = this.lastWarmTime.get(userId);
         const now = Date.now();
         if (lastWarm && (now - lastWarm) < this.WARM_INTERVAL * 0.5) {
-            console.log(`⏭️ Cache Warmer: Skipping ${userId}, recently warmed`);
+            console.log(`⏭️ Cache Warmer: Skipping ${userRef(userId)}, recently warmed`);
             return;
         }
 
@@ -95,13 +96,13 @@ class CacheWarmer {
         this.lastWarmTime.set(userId, now);
 
         try {
-            console.log(`🔥 Cache Warmer: Warming cache for user ${userId}`);
+            console.log(`🔥 Cache Warmer: Warming cache for user ${userRef(userId)}`);
             const startTime = Date.now();
 
             // Get user data
             const user = await User.findOne({ supabase_id: userId }).lean();
             if (!user) {
-                console.log(`⚠️ Cache Warmer: User ${userId} not found`);
+                console.log(`⚠️ Cache Warmer: User ${userRef(userId)} not found`);
                 return;
             }
 
@@ -113,10 +114,10 @@ class CacheWarmer {
             ]);
 
             const duration = Date.now() - startTime;
-            console.log(`✅ Cache Warmer: User ${userId} cache warmed in ${duration}ms`);
+            console.log(`✅ Cache Warmer: User ${userRef(userId)} cache warmed in ${duration}ms`);
 
         } catch (error) {
-            console.error(`❌ Cache Warmer: Error warming cache for user ${userId}:`, error.message);
+            console.error(`❌ Cache Warmer: Error warming cache for user ${userRef(userId)}:`, error.message);
         } finally {
             this.warmingInProgress.delete(userId);
         }
@@ -138,7 +139,7 @@ class CacheWarmer {
         try {
             const cached = await redis.get(cacheKey);
             if (cached) {
-                console.log(`💾 Cache Warmer: Personalized articles already cached for ${userId}`);
+                console.log(`💾 Cache Warmer: Personalized articles already cached for ${userRef(userId)}`);
                 return;
             }
         } catch (err) {
@@ -148,7 +149,7 @@ class CacheWarmer {
         // Pre-generate personalized articles
         const userEmbedding = user?.embedding_pca || user?.embedding;
         if (!userEmbedding) {
-            console.log(`⚠️ Cache Warmer: No user embedding for ${userId}`);
+            console.log(`⚠️ Cache Warmer: No user embedding for ${userRef(userId)}`);
             return;
         }
 
@@ -190,7 +191,7 @@ class CacheWarmer {
             // Cache for 1 hour
             try {
                 await redis.set(cacheKey, JSON.stringify(response), 'EX', 3600);
-                console.log(`🔥 Cache Warmer: Cached ${articles.length} personalized articles for ${userId}`);
+                console.log(`🔥 Cache Warmer: Cached ${articles.length} personalized articles for ${userRef(userId)}`);
             } catch (err) {
                 console.error(`⚠️ Cache Warmer: Redis set error:`, err.message);
             }
@@ -209,7 +210,7 @@ class CacheWarmer {
         try {
             const cached = await redis.get(cacheKey);
             if (cached) {
-                console.log(`💾 Cache Warmer: Fast articles already cached for ${userId}`);
+                console.log(`💾 Cache Warmer: Fast articles already cached for ${userRef(userId)}`);
                 return;
             }
         } catch (err) {
@@ -242,7 +243,7 @@ class CacheWarmer {
 
             try {
                 await redis.set(cacheKey, JSON.stringify(response), 'EX', 1800); // 30 minutes
-                console.log(`🔥 Cache Warmer: Cached ${articles.length} fast articles for ${userId}`);
+                console.log(`🔥 Cache Warmer: Cached ${articles.length} fast articles for ${userRef(userId)}`);
             } catch (err) {
                 console.error(`⚠️ Cache Warmer: Redis set error:`, err.message);
             }
@@ -335,7 +336,7 @@ class CacheWarmer {
      * Force warm cache for specific user
      */
     async forceWarmUser(userId) {
-        console.log(`🔥 Cache Warmer: Force warming user ${userId}`);
+        console.log(`🔥 Cache Warmer: Force warming user ${userRef(userId)}`);
         this.markUserActive(userId);
         await this.warmUserCache(userId);
     }

@@ -31,6 +31,7 @@ const Reel = require('../models/Reel');
 const Source = require('../models/Source');
 const UserActivity = require('../models/UserActivity');
 const puppeteer = require('puppeteer');
+const { userRef } = require('../utils/logSafe');
 const axios = require('axios'); // Replace fetch with axios
 const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -99,7 +100,7 @@ async function getSmartCacheTTL(userId) {
             tier = 'inactive';
         }
 
-        console.log(`📊 Smart cache TTL for user ${userId.substring(0, 8)}: ${tier} (${totalInteractions} interactions/week) → ${ttl}s`);
+        console.log(`📊 Smart cache TTL for user ${userRef(userId)}: ${tier} (${totalInteractions} interactions/week) → ${ttl}s`);
 
         return ttl;
     } catch (error) {
@@ -634,7 +635,7 @@ async function buildOptimizedFeed({ userId, cursor, limit, strategy }) {
     const startTime = Date.now();
 
     console.log(`🔍 buildOptimizedFeed called:`, {
-        userId: userId?.substring(0, 8),
+        user: userRef(userId),
         hasUserId: !!userId,
         strategy,
         limit
@@ -651,7 +652,7 @@ async function buildOptimizedFeed({ userId, cursor, limit, strategy }) {
 
     // For logged-in users with personalized strategy
     if (userId && strategy === 'personalized') {
-        console.log(`🎯 Attempting personalized feed for user ${userId.substring(0, 8)}`);
+        console.log(`🎯 Attempting personalized feed for user ${userRef(userId)}`);
 
         // The viewer's taste vector comes straight from their user document. It used to be
         // read from a Redis copy first, but that copy is ~230 ms away, the document is
@@ -685,7 +686,7 @@ async function buildOptimizedFeed({ userId, cursor, limit, strategy }) {
 
                         // No interactions yet → seed from top trending content
                         if (!seedVector || seedVector.length === 0) {
-                            console.log(`🌱 Generating seed embedding for new user ${userId.substring(0, 8)}`);
+                            console.log(`🌱 Generating seed embedding for new user ${userRef(userId)}`);
                             seedVector = await generateSeedEmbedding();
                         }
 
@@ -1374,7 +1375,7 @@ function applyInteractionWeights(interactions, decayRate = 0.95) {
 // Helper: Get user preferences based on interaction history
 async function getUserPreferences(userId) {
     try {
-        console.log(`🔍 Getting user preferences for userId: ${userId}`);
+        console.log(`🔍 Getting user preferences for userId: ${userRef(userId)}`);
 
         // ⚡ PHASE 1 OPTIMIZATION: Try to use pre-calculated user embedding first (10-20x faster)
         const User = require('../models/User');
@@ -1414,7 +1415,7 @@ async function getUserPreferences(userId) {
             .limit(100)
             .lean();
 
-        console.log(`📊 Found ${recentActivity.length} recent activities for user ${userId}`);
+        console.log(`📊 Found ${recentActivity.length} recent activities for user ${userRef(userId)}`);
 
         // Also check reel interactions from the Reel model
         const likedReels = await Reel.find({
@@ -1434,7 +1435,7 @@ async function getUserPreferences(userId) {
             dislikedBy: userId
         }).select('source categories embedding embedding_pca updatedAt').populate('source', 'name').lean();
 
-        console.log(`📊 User ${userId} interactions: ${likedReels.length} liked, ${savedReels.length} saved, ${viewedReels.length} viewed, ${dislikedReels.length} disliked`);
+        console.log(`📊 User ${userRef(userId)} interactions: ${likedReels.length} liked, ${savedReels.length} saved, ${viewedReels.length} viewed, ${dislikedReels.length} disliked`);
 
         // DEBUG: Check how many have embeddings
         const likedWithPCA = likedReels.filter(r => r.embedding_pca && r.embedding_pca.length > 0).length;
@@ -1492,7 +1493,7 @@ async function getUserPreferences(userId) {
             .filter(reel => (reel.embedding_pca || reel.embedding) && (reel.embedding_pca?.length > 0 || reel.embedding?.length > 0))
             .map(reel => reel.embedding_pca || reel.embedding);
 
-        console.log(`🧠 Found ${validEmbeddings.length} reels with embeddings from likes/saves for user ${userId}`);
+        console.log(`🧠 Found ${validEmbeddings.length} reels with embeddings from likes/saves for user ${userRef(userId)}`);
 
         // Fallback to viewed reels if user has no likes/saves yet (cold start problem)
         if (validEmbeddings.length === 0 && viewedReels.length > 0) {
@@ -1553,9 +1554,9 @@ async function getUserPreferences(userId) {
 
             averageEmbedding = averageEmbedding.map(sum => sum / validEmbeddings.length);
 
-            console.log(`✅ Calculated ${embeddingSize}D average embedding for user ${userId} from ${validEmbeddings.length} reels`);
+            console.log(`✅ Calculated ${embeddingSize}D average embedding for user ${userRef(userId)} from ${validEmbeddings.length} reels`);
         } else {
-            console.log(`⚠️ No embeddings found for user ${userId} (no likes/saves/views), will use trending fallback`);
+            console.log(`⚠️ No embeddings found for user ${userRef(userId)} (no likes/saves/views), will use trending fallback`);
         }
 
         // PHASE 2.3: Extract negative signals (disliked sources and categories)
@@ -1589,11 +1590,11 @@ async function getUserPreferences(userId) {
             recentActivityCount: recentActivity.length
         };
 
-        console.log(`✅ User ${userId} preferences: ${prefs.totalInteractions} interactions, ${prefs.sourcePreferences.length} sources, embedding: ${averageEmbedding ? averageEmbedding.length + 'D' : 'none'}`);
+        console.log(`✅ User ${userRef(userId)} preferences: ${prefs.totalInteractions} interactions, ${prefs.sourcePreferences.length} sources, embedding: ${averageEmbedding ? averageEmbedding.length + 'D' : 'none'}`);
 
         return prefs;
     } catch (error) {
-        console.error(`❌ Error getting user preferences for ${userId}:`, error);
+        console.error(`❌ Error getting user preferences for ${userRef(userId)}:`, error);
         return {
             sourcePreferences: [],
             categoryPreferences: [],
@@ -1607,7 +1608,7 @@ async function getUserPreferences(userId) {
 // Helper: Get personalized reels for a user with Atlas Search
 async function getPersonalizedReels(req, res, userId, limit, page, skip) {
     try {
-        console.log(`🎯 Getting personalized reels for user ${userId}`);
+        console.log(`🎯 Getting personalized reels for user ${userRef(userId)}`);
         const sessionId = req.query.sessionId || crypto.randomUUID(); // For dynamism
         const cacheKey = `reels_personalized_${userId}_page_${page}_limit_${limit}_session_${sessionId}`;
 
@@ -2219,14 +2220,14 @@ router.post('/reels/warmup', async (req, res) => {
             return res.status(401).json({ error: 'Invalid token' });
         }
 
-        console.log(`🔥 Warming up feed for user ${userId.substring(0, 8)}...`);
+        console.log(`🔥 Warming up feed for user ${userRef(userId)}`);
 
         // Get user preferences and embedding
         const userPrefs = await getUserPreferences(userId);
         const userEmbedding = userPrefs.averageEmbedding?.slice(0, 128);
 
         if (!userEmbedding || userEmbedding.length !== 128) {
-            console.log(`⚠️ No embedding for warm-up, user ${userId.substring(0, 8)}`);
+            console.log(`⚠️ No embedding for warm-up, user ${userRef(userId)}`);
             return res.json({
                 success: false,
                 reason: 'no_embedding',
@@ -2254,7 +2255,7 @@ router.post('/reels/warmup', async (req, res) => {
         }), 'EX', WARMUP_CACHE_TTL);
 
         const duration = Date.now() - startTime;
-        console.log(`✅ Warm-up complete for user ${userId.substring(0, 8)} in ${duration}ms (${reels.length} reels)`);
+        console.log(`✅ Warm-up complete for user ${userRef(userId)} in ${duration}ms (${reels.length} reels)`);
 
         res.set({ 'X-Response-Time': `${duration}ms` });
 
@@ -2449,7 +2450,7 @@ router.get('/reels/feed', async (req, res) => {
                 const jwt = require('jsonwebtoken');
                 const decoded = jwt.decode(authToken);
                 userId = decoded?.sub || decoded?.user_id || decoded?.id;
-                console.log(`👤 Feed for user: ${userId?.substring(0, 8)}...`);
+                console.log(`👤 Feed for user: ${userRef(userId)}`);
             } catch (err) {
                 console.warn('⚠️ Token decode failed:', err.message);
             }
@@ -2494,7 +2495,7 @@ router.get('/reels', async (req, res) => {
                 const jwt = require('jsonwebtoken');
                 const decoded = jwt.decode(authToken);
                 userId = decoded?.sub || decoded?.user_id || decoded?.id;
-                console.log(`👤 Personalized feed for user: ${userId}`);
+                console.log(`👤 Personalized feed for user: ${userRef(userId)}`);
             } catch (err) {
                 console.warn('⚠️ Could not decode user token for personalization:', err.message);
             }
@@ -2502,7 +2503,7 @@ router.get('/reels', async (req, res) => {
 
         // If user is logged in, provide personalized content with PHASE 3.1 hybrid scoring
         if (userId && (sort === 'personalized' || sort === 'mixed')) {
-            console.log(`🎯 Using Phase 3.1 hybrid personalization for user ${userId.substring(0, 8)}`);
+            console.log(`🎯 Using Phase 3.1 hybrid personalization for user ${userRef(userId)}`);
 
             try {
                 // Get user preferences for hybrid scoring
@@ -2808,7 +2809,7 @@ router.post('/analytics/videos', async (req, res) => {
         console.log('📊 ====== RECEIVED VIDEO ANALYTICS BATCH ======');
         console.log('📊 Request body keys:', Object.keys(req.body));
         console.log('📊 Batch size:', req.body.batch?.length);
-        console.log('📊 Session data:', req.body.session);
+        console.log('📊 Session fields:', Object.keys(req.body.session || {}).join(','));
 
         const { batch, session } = req.body;
 
@@ -2836,8 +2837,7 @@ router.post('/analytics/videos', async (req, res) => {
 
         console.log('📊 Received video analytics batch:', {
             batchSize: batch.length,
-            userId: effectiveUserId,
-            sessionId: session?.sessionId,
+            user: userRef(effectiveUserId),
             avgCompletion: (batch.reduce((sum, a) => sum + (a.completionRate || 0), 0) / batch.length).toFixed(2) + '%'
         });
 
@@ -3092,7 +3092,7 @@ router.post('/reels/:reelId/view', async (req, res) => {
                     console.warn(`Could not create activity record: ${err.message}`);
                 });
 
-                console.log(`👀 User ${userId} viewed reel ${reelId} (duration: ${duration || 'unknown'}s)`);
+                console.log(`👀 User ${userRef(userId)} viewed reel ${reelId} (duration: ${duration || 'unknown'}s)`);
             } catch (err) {
                 // Don't fail the request if activity tracking fails
                 console.warn('Warning: Could not track user activity:', err.message);
@@ -3190,7 +3190,7 @@ router.post('/reels/:reelId/like', async (req, res) => {
                         (v, i) => v * (1 - Math.abs(alpha)) + updatedReel.embedding_pca[i] * alpha
                     );
                     await User.updateOne({ supabase_id: userId }, { embedding_pca: newEmbedding });
-                    console.log(`🧠 Incremental embedding update for user ${userId.substring(0, 8)} (like ${isLiked ? 'removed' : 'added'}, α=${alpha})`);
+                    console.log(`🧠 Incremental embedding update for user ${userRef(userId)} (like ${isLiked ? 'removed' : 'added'}, α=${alpha})`);
                 }
             } catch (embErr) {
                 console.warn('⚠️ Incremental embedding update failed (non-critical):', embErr.message);
@@ -3200,7 +3200,7 @@ router.post('/reels/:reelId/like', async (req, res) => {
         // ⚡ PHASE 1: Invalidate user embedding cache on interaction
         try {
             await redis.del(`user:emb:${userId}`);
-            console.log(`🗑️ Invalidated embedding cache for user ${userId.substring(0, 8)}...`);
+            console.log(`🗑️ Invalidated embedding cache for user ${userRef(userId)}`);
         } catch (cacheErr) {
             console.warn('⚠️ Failed to invalidate cache:', cacheErr.message);
         }
@@ -3304,7 +3304,7 @@ router.post('/reels/:reelId/dislike', async (req, res) => {
                         (v, i) => v * (1 - Math.abs(alpha)) + updatedReel.embedding_pca[i] * alpha
                     );
                     await User.updateOne({ supabase_id: userId }, { embedding_pca: newEmbedding });
-                    console.log(`🧠 Incremental embedding update for user ${userId.substring(0, 8)} (dislike ${isDisliked ? 'removed' : 'added'}, α=${alpha})`);
+                    console.log(`🧠 Incremental embedding update for user ${userRef(userId)} (dislike ${isDisliked ? 'removed' : 'added'}, α=${alpha})`);
                 }
             } catch (embErr) {
                 console.warn('⚠️ Incremental embedding update failed (non-critical):', embErr.message);
@@ -3314,7 +3314,7 @@ router.post('/reels/:reelId/dislike', async (req, res) => {
         // ⚡ PHASE 1: Invalidate user embedding cache on interaction
         try {
             await redis.del(`user:emb:${userId}`);
-            console.log(`🗑️ Invalidated embedding cache for user ${userId.substring(0, 8)}...`);
+            console.log(`🗑️ Invalidated embedding cache for user ${userRef(userId)}`);
         } catch (cacheErr) {
             console.warn('⚠️ Failed to invalidate cache:', cacheErr.message);
         }
@@ -3408,7 +3408,7 @@ router.post('/reels/:reelId/save', async (req, res) => {
                         (v, i) => v * (1 - Math.abs(alpha)) + updatedReel.embedding_pca[i] * alpha
                     );
                     await User.updateOne({ supabase_id: userId }, { embedding_pca: newEmbedding });
-                    console.log(`🧠 Incremental embedding update for user ${userId.substring(0, 8)} (${eventType}, α=${alpha})`);
+                    console.log(`🧠 Incremental embedding update for user ${userRef(userId)} (${eventType}, α=${alpha})`);
                 }
             } catch (embErr) {
                 console.warn('⚠️ Incremental embedding update failed (non-critical):', embErr.message);
@@ -3418,7 +3418,7 @@ router.post('/reels/:reelId/save', async (req, res) => {
         // ⚡ PHASE 1: Invalidate user embedding cache on interaction
         try {
             await redis.del(`user:emb:${userId}`);
-            console.log(`🗑️ Invalidated embedding cache for user ${userId.substring(0, 8)}...`);
+            console.log(`🗑️ Invalidated embedding cache for user ${userRef(userId)}`);
         } catch (cacheErr) {
             console.warn('⚠️ Failed to invalidate cache:', cacheErr.message);
         }
@@ -3573,7 +3573,7 @@ router.post('/user/clear-history', async (req, res) => {
             ]
         );
 
-        console.log(`🗑️ Cleared interaction history for user ${userId}`, {
+        console.log(`🗑️ Cleared interaction history for user ${userRef(userId)}`, {
             reelsModified: reelUpdate.modifiedCount,
             activitiesDeleted: activityDelete.deletedCount
         });
@@ -4367,7 +4367,7 @@ router.post('/reels/precompute-recommendations', async (req, res) => {
                     processed++;
 
                 } catch (error) {
-                    console.error(`❌ Error processing user ${userId}:`, error.message);
+                    console.error(`❌ Error processing user ${userRef(userId)}:`, error.message);
                     processed++;
                 }
             }));

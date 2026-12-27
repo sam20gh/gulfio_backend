@@ -17,6 +17,7 @@ const feedCachePack = require('../utils/feedCachePack');
 const { createSwrMemo } = require('../utils/swrMemo');
 const { createPollPrewarmer } = require('../utils/pollPrewarm');
 const pollService = require('../services/pollService');
+const { userRef } = require('../utils/logSafe');
 const {
   RELATED_POOL_SIZE,
   selectRelatedForReader,
@@ -183,7 +184,7 @@ async function clearUserArticleCaches(userId) {
     const keys = await redis.smembers(idxKey);
     if (keys && keys.length > 0) {
       await redis.del(...keys, idxKey);
-      console.log(`🧹 Cleared ${keys.length} cache keys for user ${userId}`);
+      console.log(`🧹 Cleared ${keys.length} cache keys for user ${userRef(userId)}`);
     } else {
       // No tracked keys; nothing to do.
     }
@@ -266,7 +267,7 @@ async function applyIncrementalEmbeddingUpdate(supabaseId, articleId, action) {
         { $set: { embedding_pca: newEmbedding, updatedAt: new Date() } }
       );
       console.log(
-        `🧠 EMA embedding update for ${supabaseId.substring(0, 8)} ` +
+        `🧠 EMA embedding update for ${userRef(supabaseId)} ` +
         `(${action}, α=${alpha})`
       );
     } else if (
@@ -285,7 +286,7 @@ async function applyIncrementalEmbeddingUpdate(supabaseId, articleId, action) {
         { $set: { embedding_pca: article.embedding_pca, updatedAt: new Date() } }
       );
       console.log(
-        `🌱 Cold-start embedding seed for ${supabaseId.substring(0, 8)} ` +
+        `🌱 Cold-start embedding seed for ${userRef(supabaseId)} ` +
         `from first like`
       );
     }
@@ -317,14 +318,14 @@ async function applyIncrementalEmbeddingUpdate(supabaseId, articleId, action) {
         );
         console.log(
           `🚫 Category '${article.category}' banned for ` +
-          `${supabaseId.substring(0, 8)} after ${inCategory} dislikes`
+          `${userRef(supabaseId)} after ${inCategory} dislikes`
         );
       }
     }
   } catch (err) {
     // Non-fatal: a missed EMA just means the daily cron handles it.
     console.warn(
-      `⚠️ Incremental embedding update failed for ${supabaseId}: ${err.message}`
+      `⚠️ Incremental embedding update failed for ${userRef(supabaseId)}: ${err.message}`
     );
   }
 }
@@ -666,7 +667,7 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false, time
       }
     } catch (err) {
       // Non-fatal: fall through and compute fresh.
-      console.warn(`⚠️ ctx cache GET error for ${userId}: ${err.message}`);
+      console.warn(`⚠️ ctx cache GET error for ${userRef(userId)}: ${err.message}`);
     }
   }
 
@@ -683,7 +684,7 @@ async function loadUserPersonalizationContext(userId, { forceFresh = false, time
           trackUserCacheKey(userId, cacheKey),
         ])
       )
-      .catch((err) => console.warn(`⚠️ ctx cache SET error for ${userId}: ${err.message}`));
+      .catch((err) => console.warn(`⚠️ ctx cache SET error for ${userRef(userId)}: ${err.message}`));
   }
   return ctx;
 }
@@ -787,7 +788,7 @@ async function computeUserPersonalizationContext(userId) {
   } catch (err) {
     // Non-fatal: missing read-time data just means the viewed penalty
     // falls back to its flat -1.0 (default for "viewed but no fraction").
-    console.warn(`⚠️ Failed to load view/read activity for ${userId}: ${err.message}`);
+    console.warn(`⚠️ Failed to load view/read activity for ${userRef(userId)}: ${err.message}`);
   }
 
   // Preserve liked order as best as we can — Mongo array order is the
@@ -977,7 +978,7 @@ function scorePersonalizedCandidates(candidates, ctx, { page = 1 } = {}) {
     const vectorPct = Math.round((totalAbsVector / totalAbsScore) * 100);
     if (process.env.PERS_LOG_VECTOR_PCT === '1' || vectorPct < 3) {
       console.log(
-        `📐 vector contribution for ${ctx.userId?.substring?.(0, 8) || '?'}: ` +
+        `📐 vector contribution for ${userRef(ctx.userId)}: ` +
         `${vectorPct}% (${withEmbeddingCount}/${candidates.length} candidates had embedding)`
       );
     }
@@ -1075,7 +1076,7 @@ async function getCohereQueryForUser(userId, likedIdsOrdered) {
     }
     return query;
   } catch (err) {
-    console.warn(`⚠️ getCohereQueryForUser failed for ${userId}: ${err.message}`);
+    console.warn(`⚠️ getCohereQueryForUser failed for ${userRef(userId)}: ${err.message}`);
     return null;
   }
 }
@@ -1787,7 +1788,7 @@ function spawnBackgroundRegen({ cacheKey, cacheTag, lockKey, userId, params }) {
         const { articles } = await computePersonalizedLight(params);
         await writeLightCache({ userId, cacheKey, cacheTag, articles });
         console.log(
-          `♻️  pers-v2 light SWR regen done for ${userId} in ${Date.now() - lockStart}ms`
+          `♻️  pers-v2 light SWR regen done for ${userRef(userId)} in ${Date.now() - lockStart}ms`
         );
       } finally {
         await redis.del(lockKey);
@@ -1795,7 +1796,7 @@ function spawnBackgroundRegen({ cacheKey, cacheTag, lockKey, userId, params }) {
     } catch (err) {
       // Non-fatal: stale already served, regen failure just means next
       // request also misses fresh. Log and move on.
-      console.warn(`⚠️ SWR background regen failed for ${userId}:`, err.message);
+      console.warn(`⚠️ SWR background regen failed for ${userRef(userId)}:`, err.message);
     }
   });
 }
@@ -2505,7 +2506,7 @@ articleRouter.get('/following', auth, ensureMongoUser, async (req, res) => {
     const defaultLang = userLanguagePref.toLowerCase();
     const language = req.query.language || defaultLang;
 
-    console.log(`📰 Following feed for user ${userId}, page ${page}, limit ${limit}, lang: ${language}`);
+    console.log(`📰 Following feed for user ${userRef(userId)}, page ${page}, limit ${limit}, lang: ${language}`);
 
     // Step 1: Get user's followed source groups
     const user = await User.findOne({ supabase_id: userId })
@@ -2515,7 +2516,7 @@ articleRouter.get('/following', auth, ensureMongoUser, async (req, res) => {
     const followedGroups = user?.following_sources || [];
 
     if (followedGroups.length === 0) {
-      console.log(`📭 User ${userId} is not following any sources`);
+      console.log(`📭 User ${userRef(userId)} is not following any sources`);
       return res.json({
         articles: [],
         page,
@@ -3258,7 +3259,7 @@ articleRouter.get('/personalized', auth, ensureMongoUser, async (req, res) => {
     const defaultLang = userLanguagePref.toLowerCase(); // 'Arabic' -> 'arabic', 'English' -> 'english'
     const language = req.query.language || defaultLang;
 
-    console.log(`🔥 PERSONALIZED ENDPOINT START for user ${userId}, page ${page}, limit ${limit}, lang: ${language} (user pref: ${userLanguagePref})`);
+    console.log(`🔥 PERSONALIZED ENDPOINT START for user ${userRef(userId)}, page ${page}, limit ${limit}, lang: ${language} (user pref: ${userLanguagePref})`);
 
     // Enhanced cache key with user preferences
     // Page 1 uses an hour-key so it refreshes every hour rather than being stale all day
@@ -4073,7 +4074,7 @@ articleRouter.get('/personalized-category', auth, ensureMongoUser, async (req, r
     // shouldn't be tapping it anyway, but if they do, return empty so the
     // chip click doesn't reintroduce the rejected content.
     if (ctx?.dislikedCategories?.has(category)) {
-      console.log(`🏷️ User ${supabaseId} has disliked category "${category}"; returning empty`);
+      console.log(`🏷️ User ${userRef(supabaseId)} has disliked category "${category}"; returning empty`);
       return res.json([]);
     }
 
@@ -4434,9 +4435,9 @@ articleRouter.get('/', async (req, res) => {
           if (mongoUser && mongoUser.type === 'publisher' && mongoUser.publisher_group) {
             userPublisherGroups = mongoUser.publisher_group;
             isAuthenticated = true;
-            console.log(`🔐 Publisher user detected: ${mongoUser.email}, groups: ${userPublisherGroups}`);
+            console.log(`🔐 Publisher user detected: ${userRef(user.id)}, groups: ${userPublisherGroups}`);
           } else {
-            console.log(`🔐 Regular user or admin: ${mongoUser?.email || 'unknown'}, type: ${mongoUser?.type || 'none'}`);
+            console.log(`🔐 Regular user or admin: ${userRef(user.id)}, type: ${mongoUser?.type || 'none'}`);
             isAuthenticated = true; // Still authenticated, just not a publisher
           }
         }
@@ -4892,7 +4893,7 @@ articleRouter.post('/:id/react', auth, ensureMongoUser, async (req, res) => {
     const wasNewLike = action === 'like';
 
     const processingTime = Date.now() - startTime;
-    console.log(`✅ ${action} processed in ${processingTime}ms for user ${userId} on article ${articleId} (likes: ${likes}, dislikes: ${dislikes})`);
+    console.log(`✅ ${action} processed in ${processingTime}ms for user ${userRef(userId)} on article ${articleId} (likes: ${likes}, dislikes: ${dislikes})`);
 
     // Update the cached counts in the article document synchronously before responding
     // This ensures the counts are immediately available for subsequent reads
@@ -4969,7 +4970,7 @@ articleRouter.post('/:id/react', auth, ensureMongoUser, async (req, res) => {
     console.error('❌ Request details:', {
       articleId: req.params.id,
       action: req.body.action,
-      userId: req.mongoUser?.supabase_id,
+      user: userRef(req.mongoUser?.supabase_id),
       errorMessage: error.message,
       errorStack: error.stack?.split('\n').slice(0, 3).join('\n') // First 3 lines of stack trace
     });

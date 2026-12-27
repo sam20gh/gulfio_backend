@@ -1,5 +1,6 @@
 // utils/notificationService.js
 const User = require('../models/User');
+const { userRef } = require('./logSafe');
 const Notification = require('../models/Notification'); // Phase 3.3: Notification history
 const sendExpoNotification = require('./sendExpoNotification');
 const policy = require('./notificationPolicy');
@@ -26,7 +27,7 @@ class NotificationService {
                 data,
             });
         } catch (error) {
-            console.error(`Error saving notification to database for ${userId}:`, error);
+            console.error(`Error saving notification to database for ${userRef(userId)}:`, error);
             // Don't throw - notification history is non-critical
         }
     }
@@ -44,12 +45,12 @@ class NotificationService {
             // Find the user and check their notification settings
             const user = await User.findOne({ supabase_id: userId });
             if (!user) {
-                console.log(`User not found: ${userId}`);
+                console.log(`User not found: ${userRef(userId)}`);
                 return false;
             }
 
             if (!user.pushToken) {
-                console.log(`No push token for user: ${userId}`);
+                console.log(`No push token for user: ${userRef(userId)}`);
                 return false;
             }
 
@@ -57,7 +58,7 @@ class NotificationService {
 
             // Check if the specific notification type is enabled (missing key = schema default)
             if (!policy.isTypeEnabled(user, notificationType)) {
-                console.log(`Notification type ${notificationType} disabled for user: ${userId}`);
+                console.log(`Notification type ${notificationType} disabled for user: ${userRef(userId)}`);
                 return false;
             }
 
@@ -72,21 +73,21 @@ class NotificationService {
                     bypassBudget: isBreaking,
                 });
                 if (!eligible.length) {
-                    console.log(`Broadcast push to ${userId} blocked by policy:`, skipped);
+                    console.log(`Broadcast push to ${userRef(userId)} blocked by policy:`, skipped);
                     return false;
                 }
             }
 
             // Send the push notification
             await sendExpoNotification(title, body, tokens, data, actions);
-            console.log(`Notification sent to user ${userId} for type ${notificationType}`);
+            console.log(`Notification sent to user ${userRef(userId)} for type ${notificationType}`);
 
             // Save to database for notification history (Phase 3.3)
             await this.saveNotificationToDatabase(userId, data.type || notificationType, title, body, data);
 
             return true;
         } catch (error) {
-            console.error(`Error sending notification to user ${userId}:`, error);
+            console.error(`Error sending notification to user ${userRef(userId)}:`, error);
             return false;
         }
     }
@@ -619,7 +620,7 @@ class NotificationService {
                 });
 
                 if (mentionedUser && mentionedUser.supabase_id !== mentionerId) {
-                    console.log(`📢 Sending mention notification to ${mentionedUser.name} (${mentionedUser.supabase_id})`);
+                    console.log(`📢 Sending mention notification to ${userRef(mentionedUser.supabase_id)}`);
                     await this.sendMentionNotification(
                         mentionedUser.supabase_id,
                         mentionerId,

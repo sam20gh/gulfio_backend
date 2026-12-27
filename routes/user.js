@@ -1,4 +1,5 @@
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const User = require('../models/User');
 const auth = require('../middleware/auth');
@@ -102,7 +103,7 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
     }
 
     try {
-        console.log(`Dashboard summary requested for user: ${userId}`);
+        console.log(`Dashboard summary requested for user: ${userRef(userId)}`);
 
         // Check cache first (with timeout)
         let cachedResult = null;
@@ -111,7 +112,7 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
                 const cached = await redisClient.get(cacheKey);
                 if (cached) {
                     cachedResult = JSON.parse(cached);
-                    console.log(`Cache hit for user: ${userId}`);
+                    console.log(`Cache hit for user: ${userRef(userId)}`);
                     res.set('Server-Timing', `summary_cache;dur=${Date.now() - startTime}`);
                     return res.json(cachedResult);
                 }
@@ -121,11 +122,11 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
         }
 
         // Fetch from DB with aggregation and timeout
-        console.log(`Cache miss, querying DB for user: ${userId}`);
+        console.log(`Cache miss, querying DB for user: ${userRef(userId)}`);
         const dbStartTime = Date.now();
 
         // Use find instead of aggregation for better reliability
-        console.log(`Querying user directly: ${userId}`);
+        console.log(`Querying user directly: ${userRef(userId)}`);
         let user = await User.findOne({ supabase_id: userId })
             .select('_id email name avatar_url profile_image following_sources following_users liked_articles disliked_articles saved_articles saved_reels')
             .lean()
@@ -137,7 +138,7 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
             // (same as ensureMongoUser); otherwise return an empty summary —
             // never a 404, which old app builds render as a blank screen.
             if (req.user?.sub === userId) {
-                console.log(`User not found in DB, creating from token claims: ${userId}`);
+                console.log(`User not found in DB, creating from token claims: ${userRef(userId)}`);
                 try {
                     const created = await User.create({
                         supabase_id: userId,
@@ -148,12 +149,12 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
                     user = created.toObject();
                 } catch (createErr) {
                     // Race with a concurrent check-or-create is fine — re-read.
-                    console.warn(`User create failed (${createErr.message}), re-reading: ${userId}`);
+                    console.warn(`User create failed (${createErr.message}), re-reading: ${userRef(userId)}`);
                     user = await User.findOne({ supabase_id: userId }).lean().maxTimeMS(3000);
                 }
             }
             if (!user) {
-                console.log(`User not found in DB, returning empty summary: ${userId}`);
+                console.log(`User not found in DB, returning empty summary: ${userRef(userId)}`);
                 return res.json(emptyDashboardSummary());
             }
         }
@@ -184,12 +185,12 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
         }];
 
         if (!result || result.length === 0) {
-            console.log(`Query returned no results for user: ${userId}`);
+            console.log(`Query returned no results for user: ${userRef(userId)}`);
             return res.status(404).json({ message: 'User not found' });
         }
 
         const summary = result[0];
-        console.log(`DB query completed for user: ${userId} in ${Date.now() - dbStartTime}ms`);
+        console.log(`DB query completed for user: ${userRef(userId)} in ${Date.now() - dbStartTime}ms`);
 
         // Cache the result — fire-and-forget so the response isn't delayed by
         // the Redis round-trip. Note the 'EX' token: previously the TTL was
@@ -207,12 +208,12 @@ router.get('/dashboard-summary/:id', optionalAuth, async (req, res) => {
         const totalDuration = Date.now() - startTime;
         res.set('Server-Timing', `summary_db;dur=${dbDuration}, summary_total;dur=${totalDuration}`);
 
-        console.log(`Dashboard summary completed for user: ${userId} in ${totalDuration}ms`);
+        console.log(`Dashboard summary completed for user: ${userRef(userId)} in ${totalDuration}ms`);
         res.json(summary);
 
     } catch (err) {
         const duration = Date.now() - startTime;
-        console.error(`Error in /dashboard-summary/${userId} (${duration}ms):`, {
+        console.error(`Error in /dashboard-summary/${userRef(userId)} (${duration}ms):`, {
             message: err.message,
             stack: err.stack,
             name: err.name
@@ -558,7 +559,7 @@ router.post('/push-token', auth, ensureMongoUser, async (req, res) => {
             { $set: { pushToken: token } }
         );
 
-        console.log(`✅ Push token saved for user ${req.mongoUser._id}`);
+        console.log(`✅ Push token saved for user ${userRef(req.mongoUser.supabase_id)}`);
         res.json({ success: true, message: 'Push token saved' });
     } catch (err) {
         console.error('❌ Error saving push token:', err);
@@ -894,7 +895,7 @@ router.post('/:id/like-reel', auth, ensureMongoUser, async (req, res) => {
                 await User.updateOne({ supabase_id: userId }, { embedding_pca: newEmbedding });
                 // Invalidate Redis embedding cache so next feed request picks up the new taste
                 await redisClient.del(`user:emb:${userId}`).catch(() => {});
-                console.log(`🧠 [user.js] Incremental embedding update for ${userId.substring(0, 8)} (${action}, α=${alpha})`);
+                console.log(`🧠 [user.js] Incremental embedding update for ${userRef(userId)} (${action}, α=${alpha})`);
             }
         } catch (embErr) {
             console.warn('⚠️ [user.js] Incremental embedding update failed:', embErr.message);
@@ -1012,7 +1013,7 @@ router.post('/:id/save-reel', auth, ensureMongoUser, async (req, res) => {
                 );
                 await User.updateOne({ supabase_id: userId }, { embedding_pca: newEmbedding });
                 await redisClient.del(`user:emb:${userId}`).catch(() => {});
-                console.log(`🧠 [user.js] Incremental embedding update for ${userId.substring(0, 8)} (${isSaved ? 'unsave' : 'save'}, α=${alpha})`);
+                console.log(`🧠 [user.js] Incremental embedding update for ${userRef(userId)} (${isSaved ? 'unsave' : 'save'}, α=${alpha})`);
             }
         } catch (embErr) {
             console.warn('⚠️ [user.js] Incremental embedding update failed:', embErr.message);

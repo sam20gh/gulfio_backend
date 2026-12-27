@@ -8,6 +8,7 @@ const User = require('../models/User');
 const { recommendationIndex } = require('../recommendation/fastIndex');
 const auth = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/studioAuth');
+const { userRef } = require('../utils/logSafe');
 
 const router = express.Router();
 
@@ -31,7 +32,7 @@ router.get('/recommend', async (req, res) => {
         if (!forceRefresh) {
             const cachedRecommendations = recommendationIndex.getCachedUserRecommendations(userId);
             if (cachedRecommendations) {
-                console.log(`🎯 Serving cached recommendations for user ${userId}`);
+                console.log(`🎯 Serving cached recommendations for user ${userRef(userId)}`);
                 return res.json({
                     success: true,
                     source: 'cache',
@@ -41,7 +42,7 @@ router.get('/recommend', async (req, res) => {
             }
         }
 
-        console.log(`🔍 Generating fresh recommendations for user ${userId}`);
+        console.log(`🔍 Generating fresh recommendations for user ${userRef(userId)}`);
 
         // Pull user profile
         const user = await User.findOne({ supabase_id: userId })
@@ -58,7 +59,7 @@ router.get('/recommend', async (req, res) => {
             ];
             userEmbedding = user.embedding_pca;
         } else {
-            console.log(`👤 New user ${userId} - providing trending content`);
+            console.log(`👤 New user ${userRef(userId)} - providing trending content`);
         }
 
         // Ensure index
@@ -148,7 +149,7 @@ router.get('/recommend', async (req, res) => {
         // Cache result
         recommendationIndex.cacheUserRecommendations(userId, recommendations);
 
-        console.log(`✅ Generated ${recommendations.length} recommendations for user ${userId}`);
+        console.log(`✅ Generated ${recommendations.length} recommendations for user ${userRef(userId)}`);
 
         res.json({
             success: true,
@@ -199,7 +200,7 @@ router.post('/recommend/feedback', auth, async (req, res) => {
         if (Object.keys(updateData).length > 0) {
             await User.updateOne({ supabase_id: userId }, updateData);
             recommendationIndex.clearUserCache(userId);
-            console.log(`📝 Recorded ${feedback} feedback for user ${userId} on video ${videoId}`);
+            console.log(`📝 Recorded ${feedback} feedback for user ${userRef(userId)} on video ${videoId}`);
         }
 
         res.json({ success: true, message: 'Feedback recorded successfully' });

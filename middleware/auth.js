@@ -4,9 +4,9 @@ const JWT_SECRET = process.env.SUPABASE_JWT_SECRET;
 const SUPABASE_ISSUER = process.env.SUPABASE_JWT_ISSUER;
 const ADMIN_KEY = process.env.ADMIN_API_KEY;
 
+// Runs on every request to a protected route, so it logs only what went
+// wrong, and never the token or what it carries: see utils/logSafe.js.
 module.exports = async (req, res, next) => {
-    console.log('🔐 Auth middleware triggered');
-
     const apiKey = req.headers['x-api-key'];
     const hasAdminKey = apiKey === ADMIN_KEY;
 
@@ -14,10 +14,8 @@ module.exports = async (req, res, next) => {
 
     if (req.headers['authorization']?.startsWith('Bearer ')) {
         token = req.headers['authorization'].split(' ')[1];
-        console.log('🔍 Found Bearer token in Authorization header');
     } else if (req.headers['x-access-token']) {
         token = req.headers['x-access-token'];
-        console.log('🔍 Found token in x-access-token header');
     }
 
     // If we have a JWT token, always try to decode it to get user info
@@ -30,7 +28,6 @@ module.exports = async (req, res, next) => {
                     algorithms: ['HS256'],
                     issuer: SUPABASE_ISSUER,
                 });
-                console.log('✅ JWT verified successfully in auth middleware');
             } catch (verifyErr) {
                 console.log('⚠️ JWT verification failed, trying decode only:', verifyErr.message);
                 decoded = jwt.decode(token);
@@ -41,7 +38,6 @@ module.exports = async (req, res, next) => {
             }
 
             req.user = decoded;
-            console.log('🎯 Auth middleware: req.user set with sub:', req.user?.sub);
             return next();
         } catch (err) {
             console.error('❌ JWT processing failed:', err.message);
@@ -59,7 +55,6 @@ module.exports = async (req, res, next) => {
 
     // No JWT token - check for admin key only
     if (hasAdminKey) {
-        console.log('✅ Using admin API key only (no JWT), skipping user context');
         return next();
     }
 

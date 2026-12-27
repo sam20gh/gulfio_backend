@@ -1,5 +1,6 @@
 
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const User = require('../models/User');
 const Article = require('../models/Article');
@@ -10,11 +11,11 @@ router.get('/:supabaseId', async (req, res) => {
   const { supabaseId } = req.params;
 
   try {
-    console.log('🔍 Fetching recommendations for user:', supabaseId);
+    console.log('🔍 Fetching recommendations for user:', userRef(supabaseId));
 
     const user = await User.findOne({ supabase_id: supabaseId }).lean();
     if (!user) {
-      console.log('❌ User not found, providing fallback recommendations:', supabaseId);
+      console.log('❌ User not found, providing fallback recommendations:', userRef(supabaseId));
 
       // Provide fallback recommendations for non-existent users
       try {
@@ -31,7 +32,6 @@ router.get('/:supabaseId', async (req, res) => {
       }
     }
 
-    console.log('✅ User found:', user.email);
     console.log('📊 User liked articles:', user.liked_articles?.length || 0);
     console.log('📊 User saved articles:', user.saved_articles?.length || 0);
 

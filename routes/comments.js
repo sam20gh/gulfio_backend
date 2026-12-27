@@ -1,4 +1,5 @@
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const mongoose = require('mongoose');
 const Comment = require('../models/Comment'); // You'll need to create this model
@@ -570,7 +571,7 @@ router.get('/:id/comments', async (req, res) => {
         try {
             const cached = await redis.get(cacheKey);
             if (cached) {
-                console.log(`⚡ User comments cache HIT for ${userId}`);
+                console.log(`⚡ User comments cache HIT for ${userRef(userId)}`);
                 return res.json(JSON.parse(cached));
             }
         } catch (cacheError) {

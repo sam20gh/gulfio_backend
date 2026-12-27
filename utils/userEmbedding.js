@@ -5,6 +5,7 @@ const Article = require('../models/Article');
 const UserActivity = require('../models/UserActivity');
 const Comment = require('../models/Comment');
 const mongoose = require('mongoose');
+const { userRef } = require('./logSafe');
 
 /**
  * Update a user's embedding profile based on both direct activities and UserActivity records.
@@ -14,7 +15,7 @@ const mongoose = require('mongoose');
  */
 async function updateUserProfileEmbedding(userId) {
     try {
-        console.log(`📊 Updating embeddings for user: ${userId}`);
+        console.log(`📊 Updating embeddings for user: ${userRef(userId)}`);
 
         // Validate and fetch the user (support both MongoDB ObjectId and Supabase UUID)
         let user;
@@ -30,7 +31,7 @@ async function updateUserProfileEmbedding(userId) {
             throw new Error(`User not found for ID: ${userId}`);
         }
 
-        console.log(`✅ Found user: ${user.email || user.supabase_id}, MongoDB ID: ${user._id}`);
+        console.log(`✅ Found user: ${userRef(user.supabase_id)}`);
 
         // Get user activities with different weights from BOTH sources
         const activityMap = new Map();
@@ -182,7 +183,7 @@ async function updateUserProfileEmbedding(userId) {
 
         // If no positive activities, reset embeddings
         if (activityMap.size === 0) {
-            console.log(`ℹ️ No activities found for user ${user.email || userId}, resetting embeddings`);
+            console.log(`ℹ️ No activities found for user ${userRef(userId)}, resetting embeddings`);
             await User.updateOne(
                 { _id: user._id },
                 {
@@ -221,7 +222,7 @@ async function updateUserProfileEmbedding(userId) {
         const allContent = [...articles, ...reels];
 
         if (allContent.length === 0) {
-            console.log(`⚠️ No content found for user activities: ${user.email || userId}`);
+            console.log(`⚠️ No content found for user activities: ${userRef(userId)}`);
             return;
         }
 
@@ -248,7 +249,7 @@ async function updateUserProfileEmbedding(userId) {
             .map(([cat]) => cat);
         if (implicitPreferred.length > 0) {
             console.log(
-                `🏷️  Implicit preferred categories for ${user.email || userId}: ` +
+                `🏷️  Implicit preferred categories for ${userRef(userId)}: ` +
                 implicitPreferred.join(', ')
             );
         }
@@ -276,7 +277,7 @@ async function updateUserProfileEmbedding(userId) {
         let embedding = [];
         try {
             embedding = await getDeepSeekEmbedding(profileText);
-            console.log(`✅ Generated embedding (${embedding.length}D) for user ${user.email || userId}`);
+            console.log(`✅ Generated embedding (${embedding.length}D) for user ${userRef(userId)}`);
         } catch (err) {
             console.warn('DeepSeek embedding error for user:', err.message);
             return;
@@ -287,12 +288,12 @@ async function updateUserProfileEmbedding(userId) {
         try {
             embedding_pca = await convertToPCAEmbedding(embedding);
             if (embedding_pca) {
-                console.log(`✅ Generated PCA embedding (${embedding_pca.length}D) for user ${user.email || userId}`);
+                console.log(`✅ Generated PCA embedding (${embedding_pca.length}D) for user ${userRef(userId)}`);
             } else {
-                console.warn(`⚠️ Failed to generate PCA embedding for user ${user.email || userId}`);
+                console.warn(`⚠️ Failed to generate PCA embedding for user ${userRef(userId)}`);
             }
         } catch (err) {
-            console.error(`❌ PCA conversion error for user ${user.email || userId}:`, err.message);
+            console.error(`❌ PCA conversion error for user ${userRef(userId)}:`, err.message);
         }
 
         // Update user with both embeddings + implicit preferred categories
@@ -309,10 +310,10 @@ async function updateUserProfileEmbedding(userId) {
             }
         );
 
-        console.log(`✅ Updated embeddings for user ${user.email || userId}`);
+        console.log(`✅ Updated embeddings for user ${userRef(userId)}`);
 
     } catch (error) {
-        console.error(`❌ Error updating embedding for user ${userId}:`, error);
+        console.error(`❌ Error updating embedding for user ${userRef(userId)}:`, error);
         throw error;
     }
 }

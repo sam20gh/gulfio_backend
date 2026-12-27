@@ -1,3 +1,5 @@
+const { userRef } = require('../utils/logSafe');
+
 class SafeCacheWarmer {
     constructor() {
         this.activeUsers = new Set();
@@ -54,7 +56,7 @@ class SafeCacheWarmer {
                 console.log(`🧹 Cache Warmer: Removed oldest user ${oldestUser} to make room`);
             }
             this.activeUsers.add(userId);
-            console.log(`📊 Cache Warmer: User ${userId} marked as active. Total: ${this.activeUsers.size}`);
+            console.log(`📊 Cache Warmer: User ${userRef(userId)} marked as active. Total: ${this.activeUsers.size}`);
         } catch (error) {
             console.error('❌ Error marking user active:', error.message);
         }
@@ -146,7 +148,7 @@ class SafeCacheWarmer {
 
         const promises = activeUsersList.slice(0, 10).map(userId =>
             this.warmUserCache(userId).catch(error => {
-                console.error(`❌ Error warming user ${userId}:`, error.message);
+                console.error(`❌ Error warming user ${userRef(userId)}:`, error.message);
                 return null;
             })
         );
@@ -169,10 +171,10 @@ class SafeCacheWarmer {
         if (warmingEntry) {
             // Check if warming has been stuck for too long (stale entry)
             if (Date.now() - warmingEntry < this.WARMING_TIMEOUT) {
-                console.log(`⏭️ Cache Warmer: Skipping ${userId}, already warming`);
+                console.log(`⏭️ Cache Warmer: Skipping ${userRef(userId)}, already warming`);
                 return;
             } else {
-                console.log(`⚠️ Cache Warmer: Clearing stale warming entry for ${userId}`);
+                console.log(`⚠️ Cache Warmer: Clearing stale warming entry for ${userRef(userId)}`);
                 this.warmingInProgress.delete(userId);
             }
         }
@@ -181,7 +183,7 @@ class SafeCacheWarmer {
         const lastWarm = this.lastWarmTime.get(userId);
         const now = Date.now();
         if (lastWarm && (now - lastWarm) < this.WARM_INTERVAL * 0.5) {
-            console.log(`⏭️ Cache Warmer: Skipping ${userId}, recently warmed`);
+            console.log(`⏭️ Cache Warmer: Skipping ${userRef(userId)}, recently warmed`);
             return;
         }
 
@@ -189,7 +191,7 @@ class SafeCacheWarmer {
         this.lastWarmTime.set(userId, now);
 
         try {
-            console.log(`🔥 Cache Warmer: Warming cache for user ${userId}`);
+            console.log(`🔥 Cache Warmer: Warming cache for user ${userRef(userId)}`);
             const startTime = Date.now();
 
             // Wrap entire warming operation in timeout
@@ -204,7 +206,7 @@ class SafeCacheWarmer {
                     ]);
 
                     if (!user) {
-                        console.log(`⚠️ Cache Warmer: User ${userId} not found`);
+                        console.log(`⚠️ Cache Warmer: User ${userRef(userId)} not found`);
                         return;
                     }
 
@@ -212,7 +214,7 @@ class SafeCacheWarmer {
                     await this.warmFastArticles(userId);
 
                     const duration = Date.now() - startTime;
-                    console.log(`✅ Cache Warmer: User ${userId} cache warmed in ${duration}ms`);
+                    console.log(`✅ Cache Warmer: User ${userRef(userId)} cache warmed in ${duration}ms`);
                 })(),
                 new Promise((_, reject) =>
                     setTimeout(() => reject(new Error('Total warming timeout')), this.WARMING_TIMEOUT)
@@ -220,7 +222,7 @@ class SafeCacheWarmer {
             ]);
 
         } catch (error) {
-            console.error(`❌ Cache Warmer: Error warming cache for user ${userId}:`, error.message);
+            console.error(`❌ Cache Warmer: Error warming cache for user ${userRef(userId)}:`, error.message);
         } finally {
             this.warmingInProgress.delete(userId);
         }
@@ -245,7 +247,7 @@ class SafeCacheWarmer {
             // Check if already cached
             const cached = await this.redis.get(cacheKey);
             if (cached) {
-                console.log(`💾 Cache Warmer: Fast articles already cached for ${userId}`);
+                console.log(`💾 Cache Warmer: Fast articles already cached for ${userRef(userId)}`);
                 return;
             }
 
@@ -279,10 +281,10 @@ class SafeCacheWarmer {
                 }));
 
                 await this.redis.set(cacheKey, JSON.stringify(response), 'EX', 1800); // 30 minutes
-                console.log(`🔥 Cache Warmer: Cached ${articles.length} fast articles for ${userId}`);
+                console.log(`🔥 Cache Warmer: Cached ${articles.length} fast articles for ${userRef(userId)}`);
             }
         } catch (error) {
-            console.error(`⚠️ Cache Warmer: Error warming fast articles for ${userId}:`, error.message);
+            console.error(`⚠️ Cache Warmer: Error warming fast articles for ${userRef(userId)}:`, error.message);
         }
     }
 
@@ -332,7 +334,7 @@ class SafeCacheWarmer {
      * Force warm cache for specific user
      */
     async forceWarmUser(userId) {
-        console.log(`🔥 Cache Warmer: Force warming user ${userId}`);
+        console.log(`🔥 Cache Warmer: Force warming user ${userRef(userId)}`);
         this.markUserActive(userId);
 
         if (!this.isInitialized) {

@@ -1,4 +1,5 @@
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const UserActivity = require('../models/UserActivity');
 const EngagementSummary = require('../models/EngagementSummary');
@@ -80,7 +81,7 @@ router.get('/analytics', auth, ensureMongoUser, async (req, res) => {
         const Article = require('../models/Article');
         const Source = require('../models/Source');
 
-        console.log('📊 Analytics request started for user:', currentUser.email);
+        console.log('📊 Analytics request started for user:', userRef(currentUser.supabase_id || currentUser._id));
         const startTime = Date.now();
 
         // Get date range from query params or use defaults (last 7 days for speed)
@@ -450,7 +451,7 @@ router.get('/video-analytics', auth, ensureMongoUser, async (req, res) => {
         const currentUser = req.mongoUser;
         const Reel = require('../models/Reel');
 
-        console.log('🎥 Video analytics request started for user:', currentUser.email);
+        console.log('🎥 Video analytics request started for user:', userRef(currentUser.supabase_id || currentUser._id));
 
         // Get date range from query params
         const daysBack = parseInt(req.query.days) || 7;

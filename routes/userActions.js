@@ -1,4 +1,5 @@
 const express = require('express');
+const { userRef } = require('../utils/logSafe');
 const router = express.Router();
 const sendExpoNotification = require('../utils/sendExpoNotification');
 const NotificationService = require('../utils/notificationService');
@@ -559,7 +560,7 @@ router.post('/article/:id/share', auth, ensureMongoUser, async (req, res) => {
             platform
         });
 
-        console.log(`✅ Share tracked for article ${articleId} by user ${userId}`);
+        console.log(`✅ Share tracked for article ${articleId} by user ${userRef(userId)}`);
 
         res.json({
             success: true,
@@ -611,7 +612,7 @@ router.post('/reel/:id/share', auth, ensureMongoUser, async (req, res) => {
             platform
         });
 
-        console.log(`✅ Reel share tracked for ${reelId} by user ${userId}`);
+        console.log(`✅ Reel share tracked for ${reelId} by user ${userRef(userId)}`);
 
         res.json({
             success: true,

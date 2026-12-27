@@ -1,6 +1,7 @@
 // utils/sendExpoNotification.js
 const { Expo } = require('expo-server-sdk');
 const User = require('../models/User');
+const { tokenRef } = require('./logSafe');
 
 // Create a single Expo SDK client
 const expo = new Expo();
@@ -15,7 +16,7 @@ async function removeInvalidToken(token) {
             { pushToken: token },
             { $unset: { pushToken: '' } }
         );
-        console.log(`🗑️ Removed invalid push token: ${token.slice(0, 30)}...`);
+        console.log(`🗑️ Removed invalid push token: ${tokenRef(token)}`);
     } catch (err) {
         console.error('Error removing invalid token:', err.message);
     }
@@ -70,7 +71,7 @@ async function sendExpoNotification(title, body, tokens = [], data = {}, actions
                 const token = chunk[i].to;
 
                 if (ticket.status === 'error') {
-                    console.error(`❌ Push ticket error for token ${token.slice(0, 30)}...:`, ticket.message, ticket.details);
+                    console.error(`❌ Push ticket error for token ${tokenRef(token)}:`, ticket.message, ticket.details && ticket.details.error);
 
                     if (ticket.details?.error === 'DeviceNotRegistered') {
                         // Token is invalid — remove it from the DB immediately
