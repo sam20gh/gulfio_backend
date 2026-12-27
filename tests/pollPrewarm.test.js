@@ -4,7 +4,15 @@
  */
 
 const { createPollPrewarmer } = require('../utils/pollPrewarm');
-const { parsePollContent, fallbackFor, excerpt } = require('../services/pollService');
+const {
+  parsePollContent,
+  buildPollMessages,
+  skipBeforeAsking,
+  cleanTitle,
+  fallbackFor,
+  excerpt,
+  EXCERPT_CHARS,
+} = require('../services/pollService');
 
 let passed = 0;
 let failed = 0;
@@ -283,24 +291,78 @@ function makeWorld({ existing = [], fail = () => false, hold = false, lookupFail
 
   console.log('poll content');
   {
-    const ok = parsePollContent(JSON.stringify({ question: '  Will prices rise?  ', options: ['Yes', ' No ', 'Unsure'] }));
-    assert(ok.question === 'Will prices rise?' && ok.options.map((o) => o.id + ':' + o.label).join() === 'a:Yes,b:No,c:Unsure', 'question and options are trimmed and lettered');
-    const objects = parsePollContent(JSON.stringify({ question: 'Q', options: [{ label: 'One' }, { text: 'Two' }, null, '', { other: 1 }] }));
+    const json = (question, options) => JSON.stringify({ question, options });
+    const labels = (poll) => poll.options.map((o) => o.id + ':' + o.label).join();
+
+    const ok = parsePollContent(json('  Who wins   the derby?  ', ['Al Hilal', ' Al Nassr ', 'A draw']));
+    assert(ok.question === 'Who wins the derby?' && labels(ok) === 'a:Al Hilal,b:Al Nassr,c:A draw', 'question and options are trimmed and lettered');
+    const objects = parsePollContent(json('Q', [{ label: 'One' }, { text: 'Two' }, null, '', { other: 1 }]));
     assert(objects.options.map((o) => o.label).join() === 'One,Two', 'object options are read, empty ones dropped');
-    const many = parsePollContent(JSON.stringify({ question: 'Q', options: ['1', '2', '3', '4', '5', '6'] }));
+    const many = parsePollContent(json('Q', ['1', '2', '3', '4', '5', '6']));
     assert(many.options.length === 4 && many.options[3].id === 'd', 'at most four options');
-    const long = parsePollContent(JSON.stringify({ question: 'Q', options: ['x'.repeat(200), 'y'] }));
+    const long = parsePollContent(json('Q', ['x'.repeat(200), 'y']));
     assert(long.options[0].label.length === 60, 'labels are capped at 60 characters');
     const bad = [
       '{"question":"Q","options":["only one"]}',
       '{"options":["a","b"]}',
       '{"question":"Q","options":"a,b"}',
       '{"question":"Q"}',
+      'null',
       'not json',
     ];
     assert(bad.every((raw) => { try { parsePollContent(raw); return false; } catch (e) { return true; } }), 'unusable answers are rejected');
+
+    // Answers that say nothing are removed; a poll left with fewer than two is dropped.
+    const trimmed = parsePollContent(json('Should the fee be scrapped?', ['Yes, long overdue', 'No, it funds roads', 'Not sure', "Don't know", 'It depends']));
+    assert(labels(trimmed) === 'a:Yes, long overdue,b:No, it funds roads', 'English filler answers are removed');
+    const farsi = parsePollContent(json('استقلال چند امتیاز می‌گیرد؟', ['سه امتیاز', 'یک امتیاز', 'نمی‌دانم', 'نامشخص است', 'بستگی به شرایط دارد', 'هنوز زود است']), 'farsi');
+    assert(labels(farsi) === 'a:سه امتیاز,b:یک امتیاز', 'Persian filler answers are removed');
+    const arabic = parsePollContent(json('من يحسم الديربي؟', ['الهلال', 'النصر', 'لا أعرف', 'غير متأكد', 'ربما']), 'arabic');
+    assert(labels(arabic) === 'a:الهلال,b:النصر', 'Arabic filler answers are removed');
+    const hollow = parsePollContent(json('آیا ادامه دارد؟', ['بله', 'نمی‌دانم', 'نامشخص']), 'farsi');
+    assert(hollow.skip === true && hollow.reason === 'fewer than two real answers', 'a poll with one real answer left is dropped');
+    const dupes = parsePollContent(json('Q', ['Al Hilal', 'al hilal ', 'Al Hilal.', 'Al Nassr']));
+    assert(labels(dupes) === 'a:Al Hilal,b:Al Nassr', 'repeated answers are kept once');
+    assert(parsePollContent(json('Q', ['Same', 'same', 'SAME'])).skip === true, 'a poll whose answers are all the same is dropped');
+    assert(labels(parsePollContent(json('Which matters more?', ['Other teams', 'Unknown players', 'Maybe next year']))) === 'a:Other teams,b:Unknown players,c:Maybe next year', 'real answers that merely contain a filler word are kept');
+
+    // The LLM may decline, and its poll must be in the article's language.
+    const declined = parsePollContent('{"skip":true}', 'farsi');
+    assert(declined.skip === true && declined.reason === 'no natural question', 'the LLM can decline to write a poll');
+    assert(parsePollContent(json('Who wins?', ['Home side', 'Away side']), 'farsi').reason === 'wrong language', 'an English poll for a Persian story is dropped');
+    assert(parsePollContent(json('من يفوز؟', ['الهلال', 'النصر']), 'english').reason === 'wrong language', 'an Arabic poll for an English story is dropped');
+    assert(!parsePollContent(json('Will iPhone 20 sell?', ['Yes, easily', 'No, too dear']), 'urdu-roman').skip, 'a language with no script rule is left alone');
+    assert(parsePollContent(json('Q'.repeat(111), ['a', 'b'])).reason === 'question too long', 'an over-long question is dropped');
+    assert(parsePollContent(json('نظر شما درباره علي كريمي چیست؟', ['عالي', 'ضعيف']), 'farsi').question === 'نظر شما درباره علی کریمی چیست؟', 'Arabic-keyboard letters in Persian text are corrected');
+
     assert(fallbackFor('farsi').options.length === 3 && fallbackFor('klingon') === fallbackFor('english'), 'unknown languages fall back to English');
-    assert(excerpt('<p>Hello   <b>world</b></p>\n\n next') === 'Hello world next' && excerpt('x'.repeat(5000)).length === 1500 && excerpt(null) === '', 'the prompt excerpt strips markup and is capped');
+    assert(excerpt('<p>Hello   <b>world</b></p>\n\n next') === 'Hello world next' && excerpt('x'.repeat(5000)).length === EXCERPT_CHARS && excerpt(null) === '', 'the prompt excerpt strips markup and is capped');
+    assert(cleanTitle('صفحه نخست » عنوان خبر') === 'عنوان خبر' && cleanTitle('Home » Story') === 'Story', 'a site breadcrumb is removed from the title');
+    assert(cleanTitle('A long headline that happens to contain » later on') === 'A long headline that happens to contain » later on' && cleanTitle(null) === '', 'a headline with a later » is left alone');
+  }
+
+  console.log('poll prompt');
+  {
+    const story = { language: 'farsi', title: 'صفحه نخست » خبر آزمایشی', content: '<p>' + 'متن خبر '.repeat(300) + '</p>' };
+    const [system, user] = buildPollMessages(story);
+    assert(system.role === 'system' && user.role === 'user', 'one system and one user message');
+    assert(/json/i.test(system.content), 'the prompt says JSON (the API rejects a JSON-mode request without the word)');
+    assert(system.content.includes('Persian') && system.content.includes('استقلال'), 'instructions and samples are in the story language');
+    assert(!system.content.includes('Riyadh derby') && !system.content.includes('ديربي'), "other languages' samples are left out");
+    assert(buildPollMessages({ language: 'arabic', title: 't', content: 'c' })[0].content.includes('ديربي'), 'Arabic stories get Arabic samples');
+    assert(buildPollMessages({ title: 't', content: 'c' })[0].content.includes('Riyadh derby'), 'a story with no language gets English');
+    assert(buildPollMessages({ language: 'Urdu', title: 't', content: 'c' })[0].content.includes('everyday Urdu'), 'the language name is matched whatever its case');
+    assert(user.content.startsWith('خبر آزمایشی\n\n') && !user.content.includes('<p>'), 'the story is sent with a clean title and no markup');
+    assert(user.content.length <= EXCERPT_CHARS + 20, 'the story text is capped');
+    assert(system.content.length < 2400, 'the instructions stay short (they are paid for on every poll)');
+
+    const longBody = 'x'.repeat(500);
+    assert(skipBeforeAsking({ title: 'فال ابجد هفتگی ۵ تا ۱۱ دی', content: longBody }) !== '', 'a Persian horoscope is decided without the LLM');
+    assert(skipBeforeAsking({ title: 'Your daily horoscope', content: longBody }) !== '' && skipBeforeAsking({ title: 'حظك اليوم مع الأبراج', content: longBody }) !== '', 'so are English and Arabic ones');
+    assert(skipBeforeAsking({ title: 'Short note', content: '<p>Too thin.</p>' }) === 'too little text', 'a story with almost no text is decided without the LLM');
+    assert(skipBeforeAsking({ title: 'Al Hilal beat Al Nassr', content: longBody }) === '', 'an ordinary story goes to the LLM');
+    assert(skipBeforeAsking({ title: 'استقبال از طرح تازه', content: longBody }) === '', 'a Persian word that merely contains the letters of "fal" is not a horoscope');
+    assert(skipBeforeAsking({ content: longBody }) === '' && skipBeforeAsking({ title: 't' }) === 'too little text', 'missing fields are handled');
   }
 
   finished = true;

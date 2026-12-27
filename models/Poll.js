@@ -21,8 +21,10 @@ const pollSchema = new mongoose.Schema({
     totalVotes: { type: Number, default: 0 },
     language: { type: String, default: 'english' },
     category: { type: String },
-    // 'generated' = LLM question; 'fallback' = generic question after LLM failure
-    origin: { type: String, enum: ['generated', 'fallback'], default: 'generated' },
+    // 'generated' = LLM question; 'fallback' = generic question after LLM failure;
+    // 'skipped' = the story gets no poll (stored with status 'disabled' and no
+    // options, so the decision is made once)
+    origin: { type: String, enum: ['generated', 'fallback', 'skipped'], default: 'generated' },
     status: { type: String, enum: ['active', 'disabled'], default: 'active' },
 }, { timestamps: true });
 
